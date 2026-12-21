@@ -13,7 +13,7 @@ FAILURES = OrderedDict()
 SESSIONS = OrderedDict()
 COOKIE = 'fiber_noc_session'
 SESSION_TTL = 8*3600
-ADMIN_PATHS = {'/olts','/olts/add','/olts/delete','/mikrotik','/mikrotiks','/mikrotiks/delete','/polling','/users','/users/save','/users/delete','/olts/backup','/onu/reboot','/onu/vlan-apply','/onu/vlan-preview'}
+ADMIN_PATHS = {'/olts','/olts/add','/olts/delete','/mikrotik','/mikrotiks','/mikrotiks/delete','/mikrotiks/traffic','/polling','/users','/users/save','/users/delete','/olts/backup','/onu/reboot','/onu/vlan-apply','/onu/vlan-preview'}
 TECH_PATHS = {'/diagnostics','/onu/diagnostics','/onu/vlan-preview'}
 
 def hash_password(password):
