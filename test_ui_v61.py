@@ -82,6 +82,41 @@ class UI61(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status_code,303)
         self.assertNotIn('mikrotik',self.app.CFG)
         self.assertEqual(self.app.routers(),[])
+    async def test_browser_session_roles_and_logout(self):
+        h={'Accept':'text/html','Origin':'http://test'}
+        self.assertEqual((await self.client.get('/',headers=h)).status_code,303)
+        bad=await self.client.post('/login',headers=dict(h,Origin='http://evil'),data={'user':'admin','password':'test'})
+        self.assertEqual(bad.status_code,403)
+        r=await self.client.post('/login',headers=h,data={'user':'admin','password':'test'})
+        self.assertEqual(r.status_code,303)
+        self.assertIn('HttpOnly',r.headers['set-cookie'])
+        page=await self.client.get('/users',headers=h)
+        self.assertEqual(page.status_code,200)
+        token=re.search(r'name="csrf" value="([a-f0-9]+)"',page.text)[1]
+        r=await self.client.post('/users/save',headers=h,data={'csrf':token,'user':'newviewer','role':'viewer','password':'longpassphrase123'})
+        self.assertEqual(r.status_code,303)
+        self.assertIn('password_hash',self.app.security.accounts(self.app.CFG)['newviewer'])
+        self.assertNotIn('password',self.app.security.accounts(self.app.CFG)['newviewer'])
+        self.assertEqual((await self.client.post('/logout',headers=h,data={'csrf':token})).status_code,303)
+        self.assertEqual((await self.client.get('/users',headers=h)).status_code,303)
+        self.assertEqual((await self.client.post('/login',headers=h,data={'user':'newviewer','password':'longpassphrase123'})).status_code,303)
+        self.assertEqual((await self.client.get('/users',headers=h)).status_code,403)
+        self.assertEqual((await self.client.get('/olts/backup',headers=h)).status_code,403)
+        self.assertEqual((await self.client.post('/onu/reboot',headers=h,data={'csrf':'x'})).status_code,403)
+    async def test_backup_admin_only_and_private(self):
+        from unittest.mock import patch
+        self.app.CFG['olts'][0]['user']='testuser'
+        auth=('admin','test')
+        page=await self.client.get('/olts',auth=auth)
+        token=re.search(r'name="csrf" value="([a-f0-9]+)"',page.text)[1]
+        with patch.object(self.app,'running_backup',return_value='hostname test\n!\n'):
+            r=await self.client.post('/olts/backup',auth=auth,headers={'Origin':'http://test'},data={'name':'OLT-01','csrf':token})
+        self.assertEqual(r.status_code,303)
+        paths=list(Path('olt-backups').glob('*.cfg'));self.assertEqual(len(paths),1)
+        self.assertEqual(paths[0].stat().st_mode & 0o777,0o600)
+        self.assertEqual((await self.client.get('/olts/backup?file='+paths[0].name,auth=auth)).status_code,200)
+        self.assertEqual((await self.client.get('/olts/backup?file='+paths[0].name,auth=('view','test'))).status_code,403)
+        self.assertEqual((await self.client.get('/olts/backup?file=../config.json',auth=auth)).status_code,404)
     async def test_viewer_permissions(self):
         self.assertEqual((await self.client.get('/mikrotiks',auth=('view','test'))).status_code,403)
         self.assertEqual((await self.client.get('/subscribers',auth=('view','test'))).status_code,200)
