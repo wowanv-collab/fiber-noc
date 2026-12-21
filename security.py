@@ -10,7 +10,7 @@ IDENTITY = ContextVar('identity', default=None)
 CSRF_KEY = secrets.token_bytes(32)
 LOCK = threading.Lock()
 FAILURES = OrderedDict()
-ADMIN_PATHS = {'/olts','/olts/add','/olts/delete','/mikrotik','/mikrotiks','/polling'}
+ADMIN_PATHS = {'/olts','/olts/add','/olts/delete','/mikrotik','/mikrotiks','/mikrotiks/delete','/polling'}
 TECH_PATHS = {'/diagnostics','/onu/diagnostics','/onu/vlan-preview'}
 
 def hash_password(password):
