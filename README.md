@@ -78,3 +78,13 @@ Read [SECURITY.md](SECURITY.md) before upgrading. Default web binding and data o
 - Профілі наразі використовують спільний набір EPON show-команд. FDB має резервний варіант brief (приймається лише при розпізнаних VLAN/MAC/ONU); оптика має резервний запит по відомих PON, максимум 16, не по кожній ONU. Успішний синтаксис FDB кешується за пристроєм і прошивкою.
 - Розпізнання і резервні команди перевірені синтетично; справжні таблиці та SNMP OID для кожної збірки ще потребують перевірки на обладнанні. Невідомі версії залишаються на загальному read-only профілі. Конфігураційні команди і реальна зміна VLAN не активовані.
 - Рекомендується поетапно додати одну OLT кожної збірки і виконати Identify firmware / Read MAC / Read active ONU / Read ONU info / Read optics / Test SNMP. Після перевірки додайте інші. Якщо команда не повернула розпізнані дані, надішліть очищений текст її виводу (без паролів та приватних даних), щоб уточнити парсер.
+
+
+## V6.3: RouterOS ARP and device management
+
+- ARP reads use /ip/arp/print with a limited .proplist; a single legacy read fallback is tried on a RouterOS trap other than permission denial. DHCP/ARP trap messages are displayed with the reason (credentials excluded). RouterOS permissions remain read-only; check API and read policies on the configured account.
+- The MikroTik page has an admin-only, CSRF-protected, explicitly confirmed Remove from panel action. It removes that source from configuration/cache and stops new polling. It does NOT send RouterOS commands or delete ONU/history. Explicit OLT NAS filters referencing the removed device are retained to avoid silently broadening MAC/IP matching; the UI warns to review them.
+- Legacy ONU info tables without VendorID/ModelID and with E0/... short names and auto_configured status are parsed. Numeric distance/RTT is accepted only with explicit matching column headers.
+- SNMP failures display the failing optical OID alias and a redacted error instead of just RuntimeError. A command timeout never exposes the community.
+- Run tests: python -m unittest test_mikrotik test_firmware test_v4 test_v5 test_v6 test_security test_ui_v61 -v
+- Compatibility tests are synthetic, not real-device tests. If CLI info still fails, provide the header and several rows of show epon onu-information (remove private descriptions and substitute MACs while preserving their format). If aggregate output times out, first test show epon onu-information interface epon0/1 manually.
