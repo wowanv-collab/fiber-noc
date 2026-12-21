@@ -12,7 +12,7 @@ from librouteros import connect
 
 from bdcom_onu import level
 from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED
-from mikrotik import record, match_clients
+from mikrotik import record, match_clients, read_arp, api_error
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 LOCKS = {}
@@ -25,7 +25,7 @@ def olt_lock(olt):
 def device_lock(olt, locks):
     with LOCK_GUARD: return locks.setdefault(olt["name"], threading.Lock())
 
-from snmp import read_olt, normalize_mac, read_fast
+from snmp import read_olt, normalize_mac, read_fast, snmp_error
 from scheduler import Scheduler, settings, DEFAULTS
 from collections import defaultdict
 from queue import Queue, Full
@@ -87,14 +87,18 @@ def routers():
 NAS_PATHS={"dhcp":("ip","dhcp-server","lease"),"arp":("ip","arp"),"ppp":("ppp","active")}
 NAS_DUE={}
 
+def nas_current(m):
+    return any(r is m for r in routers())
+
 def nas_job(m):
     label=m.get("name",m["host"]); p=settings(CFG); now=time.monotonic()
     signature=tuple(m.get(k) for k in ('host','port','user','password','ppp','tls','ca_file'))
-    if NAS_CONFIG.get(label)!=signature:
-        NAS_CONFIG[label]=signature
-        with CACHE_LOCK:
+    with CACHE_LOCK:
+        if not nas_current(m): return True
+        if NAS_CONFIG.get(label)!=signature:
+            NAS_CONFIG[label]=signature
             for k in NAS_PATHS: NAS_CACHE.pop((label,k),None); NAS_DUE.pop((label,k),None)
-    kinds=[k for k in NAS_PATHS if now>=NAS_DUE.get((label,k),0) and (k!='ppp' or m.get('ppp',False))]
+        kinds=[k for k in NAS_PATHS if now>=NAS_DUE.get((label,k),0) and (k!='ppp' or m.get('ppp',False))]
     if not kinds: return True
     ok=True
     try:
@@ -106,21 +110,31 @@ def nas_job(m):
             api=connect(host=m['host'],username=m['user'],password=m['password'],port=int(m.get('port') or (8729 if m.get('tls') else 8728)),timeout=10,**kwargs)
             try:
                 for kind in kinds:
+                    with CACHE_LOCK:
+                        if not nas_current(m): return True
                     try:
                         rows=[]
-                        for x in api.path(*NAS_PATHS[kind]):
+                        for x in (read_arp(api) if kind=='arp' else api.path(*NAS_PATHS[kind])):
                             r=record(x,kind,label)
                             if r: rows.append(dict(r,source_seen=int(time.time())))
-                        with CACHE_LOCK: NAS_CACHE[label,kind]=rows
-                        ERRORS.pop(label+' '+kind,None)
-                        NAS_DUE[label,kind]=time.monotonic()+p[kind]
+                        with CACHE_LOCK:
+                            if not nas_current(m): return True
+                            NAS_CACHE[label,kind]=rows
+                            ERRORS.pop(label+' '+kind,None)
+                            NAS_DUE[label,kind]=time.monotonic()+p[kind]
                     except Exception as exc:
-                        ERRORS[label+' '+kind]=type(exc).__name__; ok=False
-                        NAS_DUE[label,kind]=time.monotonic()+max(60,p[kind])
+                        with CACHE_LOCK:
+                            if not nas_current(m): return True
+                            ERRORS[label+' '+kind]=api_error(exc,m); ok=False
+                            NAS_DUE[label,kind]=time.monotonic()+max(60,p[kind])
             finally: api.close()
-        ERRORS.pop(label,None)
+        with CACHE_LOCK:
+            if nas_current(m): ERRORS.pop(label,None)
     except Exception as exc:
-        ERRORS[label]=type(exc).__name__; return False
+        with CACHE_LOCK:
+            if not nas_current(m): return True
+            ERRORS[label]=type(exc).__name__
+        return False
     return ok
 
 
@@ -243,13 +257,18 @@ def fast_job(o):
                     if not any(dbm(rx.get(i)) is not None for i in inventory): rx=walk(o,'rx_alt')
                     by_name={n:dbm(rx.get(i)) for i,(n,m) in inventory.items()}
                     for row in rows: row['rx']=by_name.get(row['onu'])
-                    ERRORS.pop(label+' signal',None)
-                except Exception as exc: ERRORS[label+' signal']=type(exc).__name__
+                    if any(v is not None for v in by_name.values()):
+                        ERRORS.pop(label+' signal',None)
+                    elif any(row.get('online') for row in rows):
+                        ERRORS[label+' signal']='SNMP rx/rx_alt: no valid optical readings'
+                    else:
+                        ERRORS.pop(label+' signal',None)
+                except Exception as exc: ERRORS[label+' signal']=snmp_error(exc)
                 FAST_DUE[label,'signal']=time.monotonic()+p['signal']
         with olt_lock(o): update_olt(o,rows,signal=signal)
         ERRORS.pop(label+' SNMP',None); return True
     except Exception as exc:
-        ERRORS[label+' SNMP']=type(exc).__name__; return False
+        ERRORS[label+' SNMP']=snmp_error(exc); return False
 
 
 def cli_job(o):
@@ -615,12 +634,12 @@ async def polling_save(request: Request):
     return Response(status_code=303,headers={'Location':'/polling'})
 
 
-def save_config():
+def save_config(cfg=None):
     import tempfile
     fd, path=tempfile.mkstemp(prefix="config-",suffix=".tmp",dir=".")
     try:
         with os.fdopen(fd,"w",encoding="utf-8") as f:
-            json.dump(CFG,f,ensure_ascii=False,indent=2)
+            json.dump(CFG if cfg is None else cfg,f,ensure_ascii=False,indent=2)
         os.replace(path,"config.json")
     finally:
         if os.path.exists(path): os.unlink(path)
@@ -681,7 +700,13 @@ def devices_page(msg,edit,nas,section,add_host=""):
         nas_name=router.get('name',router['host'])
         st=POLL_STATE.get('nas',{}).get(nas_name)
         state=badge('Немає даних','w') if not st else badge('OK','ok') if st.get('ok') and time.time()-st.get('finished',0)<=180 else badge('Перевірити','w')
-        body += '<tr><td><strong>'+e(nas_name)+'</strong><td>'+e(router['host'])+'<td>'+e(str(router.get('port',8728)))+'<td>'+state+'<td><a href="/mikrotiks?nas='+urllib.parse.quote(nas_name,safe='')+'">Редагувати</a>'
+        body += ('<tr><td><strong>'+e(nas_name)+'</strong><td>'+e(router['host'])+'<td>'+e(str(router.get('port',8728)))+'<td>'+state+'<td><a href="/mikrotiks?nas='+urllib.parse.quote(nas_name,safe='')+'">Редагувати</a>'
+                 +'<form method="post" action="/mikrotiks/delete">'+field('name','',nas_name,'hidden')
+                 +'<label><input type="checkbox" name="confirm" value="yes" required> Підтвердити</label> <button>Видалити з панелі</button></form>')
+        for kind in ('arp','dhcp','ppp'):
+            error=ERRORS.get(nas_name+' '+kind)
+            if error:
+                body += '<tr><td colspan="5" class="muted">'+e(kind.upper()+': '+error)+'</td></tr>'
     body += '</table></div>'
     m = next((r for r in routers() if r.get('name',r['host'])==nas),{})
     body += ('<div class=box><h3>MikroTik</h3><form method=post action="/mikrotik">'
@@ -780,6 +805,36 @@ async def save_mikrotik(request: Request):
     CFG.pop("mikrotik",None)
     save_config()
     return nas_back("NAS збережено; підключення перевіриться під час опитування")
+
+@app.post("/mikrotiks/delete")
+async def delete_mikrotik(request: Request):
+    global CFG
+    f=await form_data(request)
+    if f is None: return Response(status_code=403)
+    if f.get("confirm")!="yes": return nas_back("Потрібно підтвердити видалення")
+    name=f.get("name","")
+    with CACHE_LOCK:
+        items=list(routers())
+        if not any(r.get("name",r["host"])==name for r in items):
+            return nas_back("NAS не знайдено")
+        updated=dict(CFG,mikrotiks=[r for r in items if r.get("name",r["host"])!=name])
+        updated.pop("mikrotik",None)
+        # Keep OLT's explicit NAS filters intact: deleting their last allowed
+        # NAS must not silently allow lookup across all other routers.
+        refs=[o["name"] for o in updated["olts"] if name in o.get("nas_names",[])]
+        save_config(updated)
+        CFG=updated
+        NAS_CONFIG.pop(name,None)
+        for kind in NAS_PATHS:
+            NAS_CACHE.pop((name,kind),None)
+            NAS_DUE.pop((name,kind),None)
+            ERRORS.pop(name+' '+kind,None)
+        ERRORS.pop(name,None)
+        POLL_STATE.get('nas',{}).pop(name,None)
+    msg="MikroTik видалено лише з панелі. Історія збережена."
+    if refs: msg+=" Перевірте фільтри NAS у відповідних OLT: "+", ".join(refs)
+    return nas_back(msg)
+
 
 @app.post('/onu/vlan-preview')
 async def vlan_preview(request: Request):
