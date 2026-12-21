@@ -13,7 +13,7 @@ FAILURES = OrderedDict()
 SESSIONS = OrderedDict()
 COOKIE = 'fiber_noc_session'
 SESSION_TTL = 8*3600
-ADMIN_PATHS = {'/billing/config','/billing/sync','/olts','/olts/add','/olts/delete','/mikrotik','/mikrotiks','/mikrotiks/delete','/mikrotiks/traffic','/polling','/users','/users/save','/users/delete','/olts/backup','/onu/reboot','/onu/reboot-status','/onu/vlan-apply','/onu/vlan-preview'}
+ADMIN_PATHS = {'/network-map/location','/billing/config','/billing/sync','/olts','/olts/add','/olts/delete','/mikrotik','/mikrotiks','/mikrotiks/delete','/mikrotiks/traffic','/polling','/users','/users/save','/users/delete','/olts/backup','/onu/reboot','/onu/reboot-status','/onu/vlan-apply','/onu/vlan-preview'}
 TECH_PATHS = {'/diagnostics','/onu/diagnostics','/onu/vlan-preview'}
 
 def hash_password(password):
@@ -156,5 +156,9 @@ async def protect(request,call_next,cfg):
     try:
         response=await call_next(request)
         if request.method=='POST': LOG.info('web action user=%r role=%s path=%s status=%s',user,role,path,response.status_code)
-        return headers(response)
+        response=headers(response)
+        if path=='/network-map' and request.method=='GET' and request.query_params.get('tiles')=='1' and response.status_code==200:
+            response.headers['Content-Security-Policy']=response.headers['Content-Security-Policy'].replace("img-src 'self' data:","img-src 'self' data: https://tile.openstreetmap.org")
+            response.headers['Referrer-Policy']='strict-origin-when-cross-origin'
+        return response
     finally: IDENTITY.reset(token)
