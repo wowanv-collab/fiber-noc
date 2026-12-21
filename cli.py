@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from snmp import normalize_mac
 from bdcom_onu import parse_signal
 
-MAC = re.compile(r'^[ \t]*(\d+)[ \t]+([0-9a-f.:-]+)[ \t]+(\S+)[ \t]+(epon\d+/\d+:\d+)[ \t]*$', re.I|re.M)
+MAC = re.compile(r'^[ \t]*(\d+)[ \t]+([0-9a-f.:-]+)[ \t]+(\S+)[ \t]+(?:epon|e)[ \t]*(\d+/\d+:\d+)[ \t]*$', re.I|re.M)
 ACTIVE = re.compile(r'^\s*(EPON\d+/\d+:\d+)\s+([\da-f.]+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d{4}\.\d\d\.\d\d\.\d\d:\d\d:\d\d)\s+(\d{4}\.\d\d\.\d\d\.\d\d:\d\d:\d\d)\s+(\S+)(?:[ \t]+|\s*\n\s*)(\d+\.\d\d:\d\d:\d\d)',re.I|re.M)
 INFO = re.compile(r'^\s*(EPON\d+/\d+:\d+)\s+(\S+)\s+(\S+)\s+([\da-f.]+)\s+(.*?)\s+(static|dynamic)\s+(\S+)\s+(\S+)\s*$',re.I|re.M)
 NUM = r'(-?\d+(?:\.\d+)?)'
@@ -17,19 +17,20 @@ def parse_fdb(text):
         mac=normalize_mac(mac)
         if mac and 1<=int(vlan)<=4094:
             entry={'mac':mac,'vlan':int(vlan),'type':kind}
-            rows=out.setdefault(onu.upper(),[])
+            rows=out.setdefault("EPON"+onu,[])
             if entry not in rows: rows.append(entry)
     return out
 
 def parse_macs(text):
     return {k:sorted({r['mac'] for r in v}) for k,v in parse_fdb(text).items()}
 
-ONU_ROW = re.compile(r'^\s*(EPON\d+/\d+:\d+)\s+', re.I)
+ONU_ROW = re.compile(r'^\s*(?:EPON|E)\s*(\d+/\d+:\d+)\s+', re.I)
 MAC_TOKEN = r'(?:[0-9a-f]{4}(?:\.[0-9a-f]{4}){2}|[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}|[0-9a-f]{12})'
 DATE_TOKEN = r'(?:\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2}[.T ]\d{1,2}:\d{2}:\d{2}|N/A|--+|unknown)'
 ACTIVE_HEAD = re.compile(r'^('+MAC_TOKEN+r')\s+(\S+)\s+(\S+)\s+(\d+|N/A|--+)\s+(\d+|N/A|--+)(?:\s+|$)',re.I)
 ACTIVE_TAIL = re.compile(r'^('+DATE_TOKEN+r')\s+('+DATE_TOKEN+r')\s+(.*?)$',re.I)
 UPTIME = re.compile(r'(?:^|\s)((?:\d+\.)?\d{1,3}:\d{2}:\d{2})\s*$',re.I)
+INFO_LEGACY = re.compile(r'^('+MAC_TOKEN+r')\s+(.*?)\s*(?:\s|^)(static|dynamic)\s+(auto[-_]configured|deregistered|registered|authenticated)(?:\s+(.*))?$',re.I)
 INFO_ROW = re.compile(r'^(\S+)\s+(\S+)\s+('+MAC_TOKEN+r')\s+(.*?)\s*(?:\s|^)(static|dynamic)\s+(\S+)(?:\s+(.*))?$',re.I)
 
 
@@ -41,8 +42,8 @@ def onu_records(text):
         m=ONU_ROW.match(line)
         if m:
             if name: yield name, ' '.join(parts)
-            name=m.group(1).upper(); parts=[line[m.end():]]
-        elif (re.match(r'^(?:Interface\s|IntfName\s|Alivetime\s*$|[- ]{4,}$|\S+[#>](?:\s|$))',line,re.I)):
+            name='EPON'+m.group(1); parts=[line[m.end():]]
+        elif (re.match(r'^(?:Interface\s|Intf\s*Name\s|Alivetime\s*$|[- ]{4,}$|\S+[#>](?:\s|$))',line,re.I)):
             if name: yield name, ' '.join(parts)
             name=None; parts=[]
         elif name and line:
@@ -76,10 +77,26 @@ def parse_info(text):
     out={}
     for n,body in onu_records(text):
         m=INFO_ROW.match(body)
-        if not m: continue
-        vendor,model,mac,desc,bind,status,reason=m.groups()
+        legacy=False
+        if m:
+            vendor,model,mac,desc,bind,status,reason=m.groups()
+        else:
+            # Older 3310 tables start with MAC, without vendor/model columns.
+            m=INFO_LEGACY.match(body)
+            if not m: continue
+            mac,desc,bind,status,reason=m.groups()
+            vendor=model=None; legacy=True
         if not normalize_mac(mac): continue
-        out[n]=dict(mac=normalize_mac(mac),vendor=None if vendor=='----' else vendor,model=None if model=='----' else model,description=desc.strip(),cli_status=status,reason=reason or None,online=True if status.lower()=='auto-configured' else False if status.lower()=='deregistered' else None)
+        status=status.lower().replace('_','-')
+        row=dict(mac=normalize_mac(mac),vendor=None if vendor=='----' else vendor,model=None if model=='----' else model,description=desc.strip(),cli_status=status,reason=None if legacy else reason or None,online=True if status=='auto-configured' else False if status=='deregistered' else None)
+        # Numeric legacy tails can be distance / RTT rather than dereg reason.
+        # Only map when both explicit column names follow Status in this order.
+        if legacy and re.search(r'Status[ \t]+Distance\(m\)\s+RTT\(TQ\)',text,re.I):
+            values=(reason or '').split()
+            if len(values)==2:
+                for key,value in zip(('distance','rtt'),values):
+                    if value.isdecimal(): row[key]=int(value)
+        out[n]=row
     return out
 
 def parse_optics(text):
