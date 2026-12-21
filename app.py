@@ -7,11 +7,11 @@ import billing
 import ssl
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, FileResponse
 from librouteros import connect
 
 from bdcom_onu import level
-from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED
+from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED, reboot_onu, set_vlan3000, running_backup, vlan_command
 from mikrotik import record, match_clients, read_arp, api_error
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -351,13 +351,46 @@ def page(body, refresh=True, section="dashboard"):
         routes += [("olts","/olts","▤","OLT"),("mikrotik","/mikrotiks","⌘","MikroTik")]
     if role in ("admin","technician"):
         routes += [("diagnostics","/diagnostics","⌁","Діагностика")]
-    if role=="admin": routes += [("polling","/polling","⚙","Опитування")]
+    if role=="admin": routes += [("polling","/polling","⚙","Опитування"),("users","/users","♟","Користувачі")]
     nav="".join(f'<a class="nav-link {"active" if section==key else ""}" href="{url}" {"aria-current=page" if section==key else ""}><span class="nav-icon" aria-hidden="true">{icon}</span>{label}</a>' for key,url,icon,label in routes)
     title=next((label for key,url,icon,label in routes if key==section),"Fiber NOC")
+    logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.1 PREVIEW</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.1<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(role)}</span><span class="readonly">● MONITORING · READ ONLY</span></div></header><main>{body}<footer class="foot">Fiber NOC 6.1 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.4</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.4<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.4 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
+
+def login_page(message="",status=200):
+    return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Вхід · Fiber NOC</title><style>{CSS}
+    .login-wrap{{min-height:100vh;display:grid;place-items:center;padding:20px}}.login-box{{width:min(420px,100%);padding:32px}}.login-box form{{display:grid;gap:12px}}.login-box label{{display:grid;gap:6px;color:var(--mut)}}.login-box input{{width:100%}}.login-box button{{margin-top:6px}}
+    </style></head><body><div class="login-wrap"><div class="box login-box"><div class="brand"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET</span></span></div><h2>Вхід до системи</h2><p class="error">{html.escape(message)}</p><form method="post" action="/login"><label>Користувач<input name="user" autocomplete="username" required maxlength="64"></label><label>Пароль<input type="password" name="password" autocomplete="current-password" required maxlength="256"></label><button>Увійти</button></form></div></div></body></html>""",status_code=status)
+
+@app.get('/login')
+def login_get(): return login_page()
+
+@app.post('/login')
+async def login_post(request:Request):
+    if request.headers.get('content-type','').split(';')[0]!='application/x-www-form-urlencoded': return login_page('Некоректний запит',400)
+    try:
+        fields=urllib.parse.parse_qs((await request.body()).decode(),max_num_fields=4)
+        user=fields.get('user',[''])[0]; password=fields.get('password',[''])[0]
+    except (ValueError,UnicodeError): return login_page('Некоректний запит',400)
+    ip=request.client.host if request.client else 'unknown'
+    if security.login_blocked(ip): return login_page('Забагато спроб. Спробуйте пізніше.',429)
+    if len(user)>64 or len(password)>256: return login_page('Некоректні дані',400)
+    sid=await security.login_session(request,CFG,user,password)
+    if not sid: return login_page('Неправильний логін або пароль',401)
+    response=Response(status_code=303,headers={'Location':'/'})
+    response.set_cookie(security.COOKIE,sid,max_age=security.SESSION_TTL,httponly=True,samesite='strict',secure=request.url.scheme=='https')
+    return response
+
+@app.post('/logout')
+async def logout(request:Request):
+    if await form_data(request) is None: return Response(status_code=403)
+    security.revoke_session(request)
+    response=Response(status_code=303,headers={'Location':'/login'})
+    response.delete_cookie(security.COOKIE,httponly=True,samesite='strict',secure=request.url.scheme=='https')
+    return response
 
 def badge(text, css):
     return f'<span class="t {css}">{text}</span>'
@@ -506,11 +539,17 @@ def onu(olt: str, name: str, days: int = 7):
     if stale:
         body += '<div class="box error">Дані застарілі або OLT недоступна. Показано останні відомі значення.</div>'
     body += '<div class="onu-tiles">' + ''.join([tile("Rx ONU", f"{signal:.1f} dBm" if signal is not None else None, (level(signal)+" · "+stamp(r["rx_seen"])) if signal is not None else "Немає вимірювання", tone),tile("Distance", f'{r["distance"]:,} m'.replace(","," ") if r["distance"] is not None else None,"За даними колектора"),tile("VLAN",r["vlans"],"Останні відомі VLAN"),tile("Last Active",stamp(r["last_active"]),"Останній підтверджений Online"),tile("Rx OLT",r["rx_olt"],"dBm · CLI · "+stamp(meta.get("rx_olt_seen"))),tile("Tx Power",optical.get("tx_dbm"),"dBm · детальна діагностика"),tile("Температура",optical.get("temperature_c"),"°C · детальна діагностика"),tile("Uptime",meta.get("uptime"),"На момент опитування: "+stamp(meta.get("active_seen")))]) + '</div>'
-    body += '<div class="box"><h3>Керування VLAN</h3><p class="muted">Лише попередній перегляд. IP та DHCP налаштовуються у білінгу. FDB VLAN не є доказом конфігурації UNI.</p>'
-    if not stale and r['online']:
-        body += '<form method="post" action="/onu/vlan-preview">'+field('olt','',olt,'hidden')+field('name','',name,'hidden')+field('mac','',r['mac'],'hidden')+field('vlan','Цільовий VLAN',3000,'number','min=1 max=4094 required')+'<button>Переглянути зміну VLAN</button></form>'
-    else: body += '<p>ONU недоступна або дані застарілі.</p>'
-    body += '</div>'
+    identity=security.IDENTITY.get()
+    if not identity or identity[1]=='admin':
+        body += '<div class="box"><h3>Керування ONU</h3><p class="muted">Операції лише для адміністратора. IP/DHCP налаштовуються у білінгу.</p>'
+        if not stale and r['online']:
+            fields=field('olt','',olt,'hidden')+field('name','',name,'hidden')+field('mac','',r['mac'],'hidden')
+            if target.get('allow_reboot'):
+                body += '<form method="post" action="/onu/reboot">'+fields+'<label><input type="checkbox" name="confirm" value="yes" required> Клієнт тимчасово втратить зв’язок</label><button>Перезавантажити ONU</button></form>'
+            else: body+='<p class="muted">Перезавантаження: увімкніть дозвіл у налаштуваннях цієї OLT.</p>'
+            body += '<form method="post" action="/onu/vlan-preview">'+fields+field('vlan','Цільовий VLAN',3000,'number','readonly')+field('port','UNI порт',1,'number','readonly')+'<button>Підготувати VLAN 3000</button></form>'
+        else: body += '<p>ONU недоступна або дані застарілі.</p>'
+        body += '</div>'
     body += '<div class="chart"><div class="summary"><h3>Історія оптичного сигналу · ONU RX / OLT RX</h3><div class="ranges">'
     for d in (1,7,30,90):
         url = e(urllib.parse.urlencode({"olt":olt,"name":name,"days":d}))
@@ -553,7 +592,8 @@ def onu(olt: str, name: str, days: int = 7):
     body += ''.join(info(k,v) for k,v in [("OLT",olt),("PON",name.split(":")[0]),("ONU ID",name.split(":")[1]),("Last Active",stamp(r["last_active"])),("Vendor",meta.get("vendor")),("Model",meta.get("model")),("RTT",meta.get("rtt")),("Last Registration (OLT clock)",meta.get("registration")),("Last Deregistration (OLT clock)",meta.get("deregistration")),("Last Offline Reason",meta.get("reason"))])
     body += '</div></div><div class="box"><h3>Детальна діагностика ONU</h3><p class="muted">Час вимірювання: '+stamp(meta.get('optical_seen'))+' · час реєстрації OLT може бути некоректним (1970).</p>'
     body += ''.join(info(k,v) for k,v in [('Voltage (V)',optical.get('voltage_v')),('Bias (mA)',optical.get('bias_ma')),('Rx ONU (dBm)',optical.get('rx_dbm')),('Tx ONU (dBm)',optical.get('tx_dbm')),('PON Tx (dBm)',meta.get('pon_optics',{}).get('tx'))])
-    body += '<form method="post" action="/onu/diagnostics">'+field('olt','',olt,'hidden')+field('name','',name,'hidden')+'<button>Оновити оптичну діагностику</button></form></div>'
+    if not identity or identity[1]=='admin': body += '<form method="post" action="/onu/diagnostics">'+field('olt','',olt,'hidden')+field('name','',name,'hidden')+'<button>Оновити оптичну діагностику</button></form>'
+    body += '</div>'
     body += '<div class="box scroll"><h3>IP / MikroTik · останні відомі дані</h3><p class="muted">Збіг отримано: '+stamp(r['client_seen'])+'</p><table><tr><th>IP<th>MAC<th>VLAN<th>NAS<th>Джерело<th>Hostname<th>Rate limit<th>DHCP Last Seen<th>Lease age<th>Expires<th>Збіг<th>NAS observed (UTC)<th>FDB observed (UTC)</tr>'
     for client in json.loads(r['clients'] or '[]'):
         body += '<tr>'+''.join('<td>'+val(v) for v in [client['ip'],client['mac'],client.get('vlan') or client.get('observed_vlan'),client['nas'],client['source']+(' / invalid' if not client['valid'] else ''),client['hostname'],client['rate'],client['last_seen'],client['age'],client['expires'],client['match'],stamp(client.get('source_seen')),stamp(client.get('fdb_seen'))])+'</tr>'
@@ -583,10 +623,10 @@ async def refresh_diagnostics(request: Request):
 
 @app.get('/diagnostics')
 def diagnostics_page():
-    body='<h2>Діагностика обладнання</h2><p>Тести лише читання. Результати не містять паролів або сирих відповідей.</p>'
+    body='<h2>Діагностика обладнання</h2><p>Тести лише читання. Зведені результати. Зразок info містить перші 24 рядки таблиці ONU; не публікуйте приватні описи/MAC.</p>'
     for o in CFG['olts']:
         body+='<div class="box"><h3>'+html.escape(o['name'])+'</h3><p>Telnet port: '+html.escape(str(o.get('port') or 23))+' · '+html.escape(profile_summary(o))+'</p>'
-        for key,label in [('telnet','Test Telnet / Enable'),('version','Identify firmware'),('fdb','Read MAC / VLAN'),('active','Read active ONU'),('info','Read ONU info'),('optics','Read optics'),('snmp','Test SNMP')]:
+        for key,label in [('telnet','Test Telnet / Enable'),('version','Identify firmware'),('fdb','Read MAC / VLAN'),('active','Read active ONU'),('info','Read ONU info'),('info-sample','Зразок ONU info'),('optics','Read optics'),('snmp','Test SNMP')]:
             body+='<form method="post" action="/diagnostics">'+field('olt','',o['name'],'hidden')+field('test','',key,'hidden')+'<button>'+label+'</button></form>'
         body+='</div>'
     body+='<div class="box"><h3>MikroTik</h3><form method="post" action="/diagnostics">'+field('test','','mikrotik','hidden')+'<button>Cached API / DHCP / ARP</button></form></div>'
@@ -598,7 +638,7 @@ async def diagnostics_run(request: Request):
     if f is None: return Response(status_code=403)
     key=f.get('test','')
     o=next((x for x in CFG['olts'] if x['name']==f.get('olt')),None)
-    if key!='mikrotik' and (not o or key not in ('telnet','version','fdb','active','info','optics','snmp')): return Response(status_code=404)
+    if key!='mikrotik' and (not o or key not in ('telnet','version','fdb','active','info','info-sample','optics','snmp')): return Response(status_code=404)
     def work():
         if key=='mikrotik':
             data=leases(); counts={}
@@ -616,7 +656,7 @@ async def diagnostics_run(request: Request):
             return diagnose(o,key)
     try: result=await run_in_threadpool(work)
     except Exception as exc: result='Error: '+type(exc).__name__+(': '+str(exc) if isinstance(exc,(PermissionError,TimeoutError)) else '')
-    return page('<div class="box"><h3>'+html.escape(key)+'</h3><p>'+html.escape(result)+'</p><a href="/diagnostics">Назад</a></div>',False)
+    return page('<div class="box"><h3>'+html.escape(key)+'</h3><pre>'+html.escape(result)+'</pre><a href="/diagnostics">Назад</a></div>',False)
 
 
 @app.get('/polling')
@@ -663,6 +703,7 @@ def devices_page(msg,edit,nas,section,add_host=""):
     body = '<div class="intro"><div><h1>'+("MikroTik NAS / BGP" if section=="mikrotik" else "OLT Management")+'</h1><span class="muted">Керування джерелами моніторингу</span></div></div>'
     body += f'<div class=box>{e(msg)}</div>' if msg else ""
     if section=="olts":
+        body += '<p><a href="/olts/backup">Резервні копії конфігурацій</a></p>'
         body += '<div class="box scroll"><table><tr><th>Назва<th>Адреса<th>Telnet<th>Модель / прошивка<th>ONU (кеш)<th><th></tr>'
         with closing(db()) as c:
             counts={r["olt"]:r["n"] for r in c.execute("SELECT olt,COUNT(*) n FROM onu GROUP BY olt")}
@@ -670,7 +711,8 @@ def devices_page(msg,edit,nas,section,add_host=""):
             link = "/olts?" + urllib.parse.urlencode({"edit": o["name"]})
             body += (f'<tr><td>{e(o["name"])}<td>{e(o["host"])}<td>{int(o.get("port") or 23)}<td>{e(profile_summary(o))}<td>{counts.get(o["name"],0)}<td><a href="{e(link)}">Редагувати</a>'
                      f'<td><form method=post action="/olts/delete">{field("name", "", o["name"], "hidden")}'
-                     '<label><input type=checkbox required> так</label><button>Видалити з панелі</button></form>')
+                     '<label><input type=checkbox required> так</label><button>Видалити з панелі</button></form>'
+                     +'<form method=post action="/olts/backup">'+field('name','',o['name'],'hidden')+'<button>Бекап OLT</button></form>')
         o = next((x for x in CFG["olts"] if x["name"] == edit), {})
         configured={x['host'] for x in CFG['olts']}
         missing={host:profile for host,profile in EXPECTED.items() if host not in configured}
@@ -693,6 +735,9 @@ def devices_page(msg,edit,nas,section,add_host=""):
                  + field("password", f"Telnet пароль {keep}", kind="password")
                  + field("enable", f"Enable {keep}", kind="password")
                  + field("port", "Порт Telnet", o.get("port", 23), "number", "min=1 max=65535")
+                 + '<label><input type="checkbox" name="allow_reboot" value="yes" '+('checked' if o.get('allow_reboot') else '')+'> Дозволити reboot ONU</label>'
+                 + '<label><input type="checkbox" name="allow_vlan3000" value="yes" '+('checked' if o.get('allow_vlan3000') else '')+'> Дозволити VLAN 3000 access (транк і тест підтверджено)</label>'
+                 + '<label><input type="checkbox" name="vlan_tag_pvid" value="yes" '+('checked' if o.get('vlan_tag_pvid') else '')+'> Синтаксис tag pvid 3000 (лише якщо перевірено)</label>'
                  + '<button>Зберегти</button></form></div>')
         return page(body,False,"olts")
     body += '<div class="box scroll"><div class="tablehead"><strong>MikroTik NAS / BGP</strong><span class="muted">DHCP / ARP · Read only</span></div><table><tr><th>Назва<th>IP<th>API<th>Статус<th>'
@@ -741,6 +786,64 @@ def back(msg):
 def nas_back(msg):
     return Response(status_code=303,headers={"Location":"/mikrotiks?"+urllib.parse.urlencode({"msg":msg})})
 
+def users_back(msg):
+    return Response(status_code=303,headers={'Location':'/users?'+urllib.parse.urlencode({'msg':msg})})
+
+@app.get('/users')
+def users_page(msg:str=''):
+    e=html.escape; primary=CFG['web']['user']; current=security.IDENTITY.get()[0]
+    body='<h1>Користувачі</h1><p class="muted">Admin — керування; Viewer — тільки перегляд.</p>'
+    if msg: body+='<div class="box">'+e(msg)+'</div>'
+    for user,account in security.accounts(CFG).items():
+        role=account['role']; fixed=user==primary or user==current
+        body+='<div class="box"><h3>'+e(user)+(' · основний адміністратор' if user==primary else '')+'</h3><form method="post" action="/users/save">'+field('edit','',user,'hidden')+field('user','',user,'hidden')
+        if fixed: body+=field('role','',role,'hidden')+'<span>'+e(role)+'</span>'
+        else: body+='<select name="role"><option value="admin" '+('selected' if role=='admin' else '')+'>Admin</option><option value="viewer" '+('selected' if role=='viewer' else '')+'>Viewer</option></select>'
+        body+=field('password','Новий пароль (необов’язково)',kind='password',extra='autocomplete="new-password" minlength=14 maxlength=256')+'<button>Зберегти</button></form>'
+        if not fixed: body+='<form method="post" action="/users/delete">'+field('user','',user,'hidden')+'<label><input type="checkbox" name="confirm" value="yes" required> Підтвердити</label><button>Видалити</button></form>'
+        body+='</div>'
+    body+='<div class="box"><h3>Новий користувач</h3><form method="post" action="/users/save">'+field('user','Логін',extra='required maxlength=64')+'<select name="role"><option value="viewer">Viewer</option><option value="admin">Admin</option></select>'+field('password','Пароль від 14 символів',kind='password',extra='required autocomplete="new-password" minlength=14 maxlength=256')+'<button>Додати</button></form></div>'
+    return page(body,False,'users')
+
+@app.post('/users/save')
+async def users_save(request:Request):
+    global CFG
+    f=await form_data(request)
+    if f is None: return Response(status_code=403)
+    user=f.get('user',''); edit=f.get('edit',''); role=f.get('role',''); password=f.get('password','')
+    current=security.IDENTITY.get()[0]; primary=CFG['web']['user']; accounts=security.accounts(CFG)
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}',user) or role not in ('admin','viewer'): return users_back('Некоректний логін або роль')
+    if edit and (edit!=user or user not in accounts): return users_back('Користувача не знайдено')
+    if not edit and user in accounts: return users_back('Користувач вже існує')
+    if user in (primary,current) and role!='admin': return users_back('Не можна зняти власні або основні права адміністратора')
+    if (not edit and not password) or (password and not 14<=len(password)<=256): return users_back('Пароль від 14 до 256 символів')
+    # Hash before rebuilding the current config; check again after await.
+    digest=await run_in_threadpool(security.hash_password,password) if password else None
+    accounts=security.accounts(CFG)
+    if (edit and user not in accounts) or (not edit and user in accounts): return users_back('Користувач змінився, оновіть сторінку')
+    if security.accounts(CFG).get(current,{}).get('role')!='admin': return Response(status_code=403)
+    web=dict(CFG['web']); items=[dict(a,role='viewer' if a.get('role')=='technician' else a['role']) for a in web.get('users',[])]
+    if user==primary:
+        if digest: web.pop('password',None);web['password_hash']=digest
+    else:
+        a=dict(accounts.get(user,{}),user=user,role=role)
+        if digest: a.pop('password',None);a['password_hash']=digest
+        items=[x for x in items if x['user']!=user]+[a]
+    web['users']=items; updated=dict(CFG,web=web)
+    security.accounts(updated);save_config(updated);CFG=updated
+    return users_back('Збережено')
+
+@app.post('/users/delete')
+async def users_delete(request:Request):
+    global CFG
+    f=await form_data(request)
+    if f is None: return Response(status_code=403)
+    user=f.get('user','')
+    if f.get('confirm')!='yes' or user in (CFG['web']['user'],security.IDENTITY.get()[0]): return users_back('Видалення заборонено')
+    web=dict(CFG['web']);web['users']=[a for a in web.get('users',[]) if a['user']!=user]
+    updated=dict(CFG,web=web);save_config(updated);CFG=updated
+    return users_back('Користувача видалено')
+
 def valid_port(value):
     return value.isdecimal() and 0 < int(value) < 65536
 
@@ -773,6 +876,9 @@ async def save_olt(request: Request):
     if not set(names).issubset({r.get("name",r["host"]) for r in routers()}): return back("Невідома назва NAS")
     olt["nas_names"]=names
     olt["port"] = int(port)
+    olt["allow_reboot"]=f.get("allow_reboot")=="yes"
+    olt["allow_vlan3000"]=f.get("allow_vlan3000")=="yes"
+    olt["vlan_tag_pvid"]=f.get("vlan_tag_pvid")=="yes"
     if old:
         CFG["olts"][CFG["olts"].index(old)] = olt
     else:
@@ -836,22 +942,105 @@ async def delete_mikrotik(request: Request):
     return nas_back(msg)
 
 
+def action_target(f):
+    target=next((o for o in CFG['olts'] if o['name']==f.get('olt')),None)
+    name=f.get('name','')
+    if not target or not target.get('user') or not re.fullmatch(r'EPON[0-9]+/[0-9]+:[0-9]+',name): raise ValueError('ONU or Telnet not configured')
+    with closing(db()) as c:
+        r=c.execute('SELECT * FROM onu WHERE olt=? AND name=?',(target['name'],name)).fetchone()
+    if not r or not normalize_mac(r['mac']) or r['mac']!=f.get('mac') or not r['online'] or time.time()-r['seen']>max(180,settings(CFG)['status']*3):
+        raise ValueError('ONU або стан змінився. Оновіть сторінку.')
+    return target,r
+
 @app.post('/onu/vlan-preview')
-async def vlan_preview(request: Request):
+async def vlan_preview(request:Request):
     f=await form_data(request)
     if f is None: return Response(status_code=403)
-    olt,name=f.get('olt',''),f.get('name','')
-    target=next((o for o in CFG['olts'] if o['name']==olt),None)
-    if not target or not re.fullmatch(r'EPON\d+/\d+:\d+',name): return Response(status_code=404)
-    if not f.get('vlan','').isascii() or not f['vlan'].isdecimal() or len(f['vlan'])>4 or not 1<=int(f['vlan'])<=4094:
-        return Response('Некоректний VLAN',status_code=400)
-    with closing(db()) as c:
-        r=c.execute('SELECT * FROM onu WHERE olt=? AND name=?',(olt,name)).fetchone()
-    if not r or not normalize_mac(r['mac']) or r['mac']!=f.get('mac') or not r['online'] or time.time()-r['seen']>max(180,settings(CFG)['status']*3):
-        return Response('ONU або стан змінився. Оновіть сторінку.',status_code=409)
+    try: target,r=action_target(f)
+    except ValueError as exc: return Response(str(exc),status_code=409)
+    port=f.get('port','1')
+    if f.get('vlan')!='3000' or port!='1': return Response('Некоректний VLAN/UNI',status_code=400)
     e=html.escape
-    return page('<div class="box"><h1>Попередній перегляд VLAN</h1><p>'+e(olt+' / '+name+' · '+r['mac'])+'</p><p>Спостережені VLAN (FDB): '+e(r['vlans'] or 'невідомо')+'</p><h2>Цільовий VLAN: '+e(f['vlan'])+'</h2><p>Перевірити конфігурацію UNI, цільовий VLAN на trunk і підготовку IP у білінгу. Після зміни перевірити DHCP / ARP.</p><p class="muted">DRY RUN: жодної команди не відправлено. Запис на MikroTik відсутній. Реальна зміна OLT недоступна до перевірки команд конкретної прошивки.</p><a href="/onu?'+e(urllib.parse.urlencode(dict(olt=olt,name=name)))+'">Повернутися до ONU</a></div>',False)
+    body='<div class="box"><h1>VLAN 3000 · access</h1><p>'+e(target['name']+' / '+r['name']+' · '+r['mac'])+'</p><p>UNI '+port+' · клієнт отримує untagged трафік. VLAN 3000 має бути дозволений по всьому uplink/trunk. DHCP/IP — у білінгу.</p><pre>'+e(vlan_command(target))+'</pre><p>Зміна може тимчасово відключити абонента. Конфігурація flash не зберігається автоматично. Шаблон PON може повторно встановити старий VLAN під час перереєстрації. Перед зміною зробіть бекап OLT.</p>'
+    if target.get('allow_vlan3000'):
+        body+='<form method="post" action="/onu/vlan-apply">'+''.join(field(k,'',v,'hidden') for k,v in [('olt',target['name']),('name',r['name']),('mac',r['mac']),('port',port)])+'<label><input type="checkbox" name="confirm" value="yes" required> Підтверджую access VLAN і UNI-порт</label><button>Встановити VLAN 3000</button></form>'
+    else: body+='<p>Запис вимкнено. Дозвольте його в налаштуваннях OLT лише після тесту на окремій ONU.</p>'
+    return page(body+'</div>',False,'subscribers')
 
+async def run_onu_action(request,kind):
+    f=await form_data(request)
+    if f is None: return Response(status_code=403)
+    if f.get('confirm')!='yes': return Response('Потрібне підтвердження',status_code=400)
+    if kind=='vlan3000' and f.get('port')!='1': return Response('Некоректний UNI',status_code=400)
+    try: target,r=action_target(f)
+    except ValueError as exc: return Response(str(exc),status_code=409)
+    def work():
+        with TELNET_LIMIT, device_lock(target,CLI_LOCKS):
+            current,row=action_target(f)
+            if current is not target: raise ValueError('OLT configuration changed')
+            if security.accounts(CFG).get(security.IDENTITY.get()[0],{}).get('role')!='admin': raise PermissionError('Admin required')
+            key=(target['name'],'onu-write')
+            if time.monotonic()<MANUAL_DUE.get(key,0): raise ValueError('Wait 60 seconds before another action')
+            MANUAL_DUE[key]=time.monotonic()+60
+            if kind=='reboot': return reboot_onu(target,row['name'],row['mac'])
+            return set_vlan3000(target,row['name'],row['mac'],int(f['port']))
+    try:
+        result=await run_in_threadpool(work)
+        security.LOG.info('ONU operation user=%r olt=%r onu=%r kind=%s result=returned',security.IDENTITY.get()[0],target['name'],r['name'],kind)
+    except Exception as exc:
+        security.LOG.warning('ONU operation user=%r olt=%r onu=%r kind=%s result=%s',security.IDENTITY.get()[0],target['name'],r['name'],kind,type(exc).__name__)
+        result='Не підтверджено: '+(str(exc) if isinstance(exc,(ValueError,PermissionError)) else type(exc).__name__)+'. Перевірте стан вручну перед повтором.'
+    return page('<div class="box"><h2>Результат</h2><p>'+html.escape(result)+'</p><a href="/onu?'+html.escape(urllib.parse.urlencode({'olt':target['name'],'name':r['name']}))+'">Назад до ONU</a></div>',False,'subscribers')
+
+@app.post('/onu/reboot')
+async def onu_reboot(request:Request): return await run_onu_action(request,'reboot')
+
+@app.post('/onu/vlan-apply')
+async def onu_vlan_apply(request:Request): return await run_onu_action(request,'vlan3000')
+
+BACKUP_DIR='olt-backups'
+BACKUP_FILE=re.compile(r'[A-Za-z0-9_-]{1,80}_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{12}\.cfg')
+
+@app.get('/olts/backup')
+def backups(file:str=''):
+    if file:
+        path=os.path.join(BACKUP_DIR,file)
+        if not BACKUP_FILE.fullmatch(file) or not os.path.isfile(path) or os.path.islink(path): return Response(status_code=404)
+        return FileResponse(path,media_type='application/octet-stream',filename=file)
+    items=sorted((n for n in os.listdir(BACKUP_DIR) if BACKUP_FILE.fullmatch(n)),reverse=True) if os.path.isdir(BACKUP_DIR) else []
+    body='<div class="box"><h2>Резервні копії OLT</h2><p class="muted">Файли можуть містити секрети; доступ лише для Admin. Збережено running-config, не flash.</p>'
+    for n in items: body+='<p><a href="/olts/backup?file='+urllib.parse.quote(n,safe='')+'">'+html.escape(n)+'</a></p>'
+    return page(body+'</div>',False,'olts')
+
+@app.post('/olts/backup')
+async def backup_olt(request:Request):
+    f=await form_data(request)
+    if f is None: return Response(status_code=403)
+    target=next((o for o in CFG['olts'] if o['name']==f.get('name') and o.get('user')),None)
+    if not target: return back('OLT / Telnet не налаштовано')
+    def work():
+        with TELNET_LIMIT,device_lock(target,CLI_LOCKS):
+            if not any(o is target for o in CFG['olts']): raise ValueError('OLT configuration changed')
+            key=(target['name'],'backup')
+            if time.monotonic()<MANUAL_DUE.get(key,0): raise ValueError('Wait 60 seconds')
+            MANUAL_DUE[key]=time.monotonic()+60
+            raw=running_backup(target)
+            os.makedirs(BACKUP_DIR,mode=0o700,exist_ok=True)
+            if os.path.islink(BACKUP_DIR): raise ValueError('Invalid backup directory')
+            os.chmod(BACKUP_DIR,0o700)
+            name=re.sub(r'[^A-Za-z0-9_-]','_',target['name'])[:80] or 'OLT'
+            filename=name+'_'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+'_'+secrets.token_hex(6)+'.cfg'
+            path=os.path.join(BACKUP_DIR,filename)
+            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            try:
+                with os.fdopen(fd,'w',encoding='utf-8') as out: out.write(raw)
+            except Exception:
+                os.unlink(path);raise
+            return filename
+    try: filename=await run_in_threadpool(work)
+    except Exception as exc: return back('Бекап не створено: '+type(exc).__name__)
+    security.LOG.info('OLT backup user=%r olt=%r file=%r',security.IDENTITY.get()[0],target['name'],filename)
+    return Response(status_code=303,headers={'Location':'/olts/backup'})
 
 @app.post("/olts/delete")
 async def delete_olt(request: Request):
