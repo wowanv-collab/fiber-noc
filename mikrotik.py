@@ -62,3 +62,41 @@ def read_arp(api):
             raise
         # A single compatibility fallback, never multiple retries per row.
         return list(path)
+
+TRAFFIC_FIELDS = '.id,name,type,dynamic,running,rx-byte,tx-byte'
+MAX_TRAFFIC_PORTS = 20
+
+def traffic_ports(value):
+    if not isinstance(value,list): return []
+    out=[]
+    for name in value:
+        if isinstance(name,str) and 0<len(name)<=128 and not any(ord(c)<32 for c in name) and name not in out:
+            out.append(name)
+    return out[:MAX_TRAFFIC_PORTS]
+
+def read_interfaces(api,stats):
+    """One narrow API table request; no continuous monitor or counter reset."""
+    path=api.path('interface')
+    kwargs={'.proplist':TRAFFIC_FIELDS if stats else '.id,name,type,dynamic,running'}
+    if stats: kwargs['stats']=''
+    rows=list(path('print',**kwargs))
+    result={}
+    for row in rows:
+        name=row.get('name')
+        if not isinstance(name,str) or not name or len(name)>128: continue
+        result[name]=dict(name=name,id=str(row.get('.id','')),type=str(row.get('type','')),dynamic=truth(row.get('dynamic')),running=truth(row.get('running')),rx=row.get('rx-byte'),tx=row.get('tx-byte'))
+    return result
+
+def traffic_sample(previous,row,monotonic,interval):
+    """Return new baseline and optional average bit/s for observed elapsed time."""
+    try:
+        rx=int(row['rx']);tx=int(row['tx'])
+        if min(rx,tx)<0 or max(rx,tx)>=2**64: raise ValueError()
+    except (ValueError,TypeError,KeyError): return None,None
+    if not row['running']: return None,None
+    baseline=(row['id'],monotonic,rx,tx)
+    if not previous or previous[0]!=baseline[0]: return baseline,None
+    dt=monotonic-previous[1]
+    if not 1<=dt<=max(180,interval*3) or rx<previous[2] or tx<previous[3]:
+        return baseline,None
+    return baseline,(8*(rx-previous[2])/dt,8*(tx-previous[3])/dt)
