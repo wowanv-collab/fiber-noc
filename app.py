@@ -11,7 +11,7 @@ from fastapi.responses import HTMLResponse, Response
 from librouteros import connect
 
 from bdcom_onu import level
-from cli import add_macs, collect, detail, diagnose
+from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED
 from mikrotik import record, match_clients
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -262,7 +262,8 @@ def cli_job(o):
     if not keys: return True
     try:
         with TELNET_LIMIT, device_lock(o,CLI_LOCKS):
-            data,errors=collect(o,keys)
+            ports={n.split(':')[0] for n,m in INVENTORY.get(label,{}).values()}
+            data,errors=collect(o,keys,ports)
             with olt_lock(o):
                 if data: update_olt(o,cli=data)
         for k in keys:
@@ -565,8 +566,8 @@ async def refresh_diagnostics(request: Request):
 def diagnostics_page():
     body='<h2>Діагностика обладнання</h2><p>Тести лише читання. Результати не містять паролів або сирих відповідей.</p>'
     for o in CFG['olts']:
-        body+='<div class="box"><h3>'+html.escape(o['name'])+'</h3><p>Telnet port: '+html.escape(str(o.get('port') or 23))+'</p>'
-        for key,label in [('telnet','Test Telnet / Enable'),('fdb','Read MAC / VLAN'),('active','Read active ONU'),('info','Read ONU info'),('optics','Read optics'),('snmp','Test SNMP')]:
+        body+='<div class="box"><h3>'+html.escape(o['name'])+'</h3><p>Telnet port: '+html.escape(str(o.get('port') or 23))+' · '+html.escape(profile_summary(o))+'</p>'
+        for key,label in [('telnet','Test Telnet / Enable'),('version','Identify firmware'),('fdb','Read MAC / VLAN'),('active','Read active ONU'),('info','Read ONU info'),('optics','Read optics'),('snmp','Test SNMP')]:
             body+='<form method="post" action="/diagnostics">'+field('olt','',o['name'],'hidden')+field('test','',key,'hidden')+'<button>'+label+'</button></form>'
         body+='</div>'
     body+='<div class="box"><h3>MikroTik</h3><form method="post" action="/diagnostics">'+field('test','','mikrotik','hidden')+'<button>Cached API / DHCP / ARP</button></form></div>'
@@ -578,7 +579,7 @@ async def diagnostics_run(request: Request):
     if f is None: return Response(status_code=403)
     key=f.get('test','')
     o=next((x for x in CFG['olts'] if x['name']==f.get('olt')),None)
-    if key!='mikrotik' and (not o or key not in ('telnet','fdb','active','info','optics','snmp')): return Response(status_code=404)
+    if key!='mikrotik' and (not o or key not in ('telnet','version','fdb','active','info','optics','snmp')): return Response(status_code=404)
     def work():
         if key=='mikrotik':
             data=leases(); counts={}
@@ -631,33 +632,42 @@ def field(name, label, value="", kind="text", extra=""):
 
 
 @app.get("/olts", response_class=HTMLResponse)
-def olts(msg: str = "", edit: str = "", nas: str = ""):
-    return devices_page(msg,edit,nas,"mikrotik" if nas else "olts")
+def olts(msg: str = "", edit: str = "", nas: str = "", add_host: str = ""):
+    return devices_page(msg,edit,nas,"mikrotik" if nas else "olts",add_host)
 
 @app.get("/mikrotiks", response_class=HTMLResponse)
 def mikrotiks(msg: str = "", nas: str = ""):
     return devices_page(msg,"",nas,"mikrotik")
 
-def devices_page(msg,edit,nas,section):
+def devices_page(msg,edit,nas,section,add_host=""):
     e = html.escape
     body = '<div class="intro"><div><h1>'+("MikroTik NAS / BGP" if section=="mikrotik" else "OLT Management")+'</h1><span class="muted">Керування джерелами моніторингу</span></div></div>'
     body += f'<div class=box>{e(msg)}</div>' if msg else ""
     if section=="olts":
-        body += '<div class="box scroll"><table><tr><th>Назва<th>Адреса<th>Telnet<th>ONU (кеш)<th><th></tr>'
+        body += '<div class="box scroll"><table><tr><th>Назва<th>Адреса<th>Telnet<th>Модель / прошивка<th>ONU (кеш)<th><th></tr>'
         with closing(db()) as c:
             counts={r["olt"]:r["n"] for r in c.execute("SELECT olt,COUNT(*) n FROM onu GROUP BY olt")}
         for o in CFG["olts"]:
             link = "/olts?" + urllib.parse.urlencode({"edit": o["name"]})
-            body += (f'<tr><td>{e(o["name"])}<td>{e(o["host"])}<td>{int(o.get("port") or 23)}<td>{counts.get(o["name"],0)}<td><a href="{e(link)}">Редагувати</a>'
+            body += (f'<tr><td>{e(o["name"])}<td>{e(o["host"])}<td>{int(o.get("port") or 23)}<td>{e(profile_summary(o))}<td>{counts.get(o["name"],0)}<td><a href="{e(link)}">Редагувати</a>'
                      f'<td><form method=post action="/olts/delete">{field("name", "", o["name"], "hidden")}'
                      '<label><input type=checkbox required> так</label><button>Видалити з панелі</button></form>')
         o = next((x for x in CFG["olts"] if x["name"] == edit), {})
+        configured={x['host'] for x in CFG['olts']}
+        missing={host:profile for host,profile in EXPECTED.items() if host not in configured}
+        selected=add_host if add_host in missing and not o else ''
+        body += '</table></div>'
+        if missing:
+            body += '<div class="box"><h3>Відомі OLT · ще не додані</h3><p class="muted">Очікувані моделі з інвентаризації; Telnet 23. Потрібні власні облікові дані.</p>'
+            for host,profile in missing.items():
+                body += '<p><a href="/olts?add_host='+urllib.parse.quote(host,safe='')+'">'+e(host)+'</a> · '+e(profile.label)+'</p>'
+            body += '</div>'
         keep = "(порожньо = без змін)" if o else ""
         need = "" if o else "required"
-        body += (f'</table></div><div class=box><h3>{"Редагувати " + e(edit) if o else "Додати OLT"}</h3>'
+        body += (f'<div class=box><h3>{"Редагувати " + e(edit) if o else "Додати OLT"}</h3>'
                  '<form method=post action="/olts/add">' + field("edit", "", o.get("name", ""), "hidden")
-                 + field("name", "Назва", o.get("name", ""), extra="readonly" if o else "required")
-                 + field("host", "IP-адреса", o.get("host", ""), extra="required")
+                 + field("name", "Назва", o.get("name", "OLT-"+selected.removeprefix("192.168.") if selected else ""), extra="readonly" if o else "required")
+                 + field("host", "IP-адреса", o.get("host", selected), extra="required")
                  + field("nas_names", "NAS (назви через кому, включно з BGP)", ",".join(o.get("nas_names",[])))
                  + field("community", f"SNMP community {keep}", kind="password", extra=need)
                  + field("user", "Telnet логін (для IP)", o.get("user", ""))
