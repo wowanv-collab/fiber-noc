@@ -17,6 +17,15 @@ OID = {
 }
 
 
+class SnmpError(RuntimeError):
+    pass
+
+def snmp_error(exc):
+    # TimeoutExpired includes the command, which contains the community.
+    if isinstance(exc,subprocess.TimeoutExpired): return "SNMP command timed out"
+    if isinstance(exc,SnmpError): return str(exc)
+    return type(exc).__name__
+
 def walk(olt, key, hexa=False):
     """{хвіст OID: значення}."""
     base = OID[key]
@@ -24,7 +33,9 @@ def walk(olt, key, hexa=False):
            "-Cr10", "-Onqe" + ("x" if hexa else ""), olt["host"], base]
     run = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=45)
     if run.returncode:
-        raise RuntimeError("SNMP: " + run.stderr.strip()[:150])
+        message=run.stderr.strip()
+        if olt.get("community"): message=message.replace(str(olt["community"]), "[hidden]")
+        raise SnmpError("SNMP "+key+": "+(" ".join(message.split())[:180] or "exit "+str(run.returncode)))
     result = {}
     for line in run.stdout.splitlines():
         parts = line.split(None, 1)
