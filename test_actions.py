@@ -49,4 +49,33 @@ class Actions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'MAC mismatch'): cli.reboot_onu(OLT,NAME,'020000000099')
             self.assertFalse(any(c.startswith('epon reboot') for c in sent))
             self.assertIn('sent',cli.reboot_onu(OLT,NAME,MAC))
+    def test_reboot_timeout_no_retry_and_confirmation(self):
+        sent=[]
+        @contextmanager
+        def fake(olt,operation=None):
+            def run(cmd):
+                sent.append(cmd)
+                if cmd.startswith('show'):
+                    return ACTIVE.replace('100 100','100 100 1970.01.22.11:42:49 1970.01.22.10:03:54 power-off 1.00:00:00')
+                raise TimeoutError('no prompt')
+            yield run
+        with patch('cli.session',fake),patch('cli.known_firmware'):
+            result=cli.reboot_onu(OLT,NAME,MAC)
+        self.assertFalse(result['ack'])
+        self.assertEqual(sum(c.startswith('epon reboot') for c in sent),1)
+        old=result['previous']; self.assertEqual(old['uptime'],'1.00:00:00')
+        self.assertTrue(cli.reboot_confirmed(old,dict(old,uptime='0.00:00:35'),40))
+        self.assertFalse(cli.reboot_confirmed(old,dict(old,uptime='1.00:00:40'),40))
+        self.assertFalse(cli.reboot_confirmed(old,dict(old,uptime='0.00:00:35',mac='020000000004'),40))
+        self.assertFalse(cli.reboot_confirmed(old,dict(old,uptime='0.00:09:00'),40))
+        self.assertFalse(cli.reboot_confirmed(old,dict(old,uptime=None),40))
+    def test_reboot_send_timeout_is_15_seconds(self):
+        import sys, types
+        from unittest.mock import Mock
+        conn=Mock()
+        with patch.dict(sys.modules,{'netmiko':types.SimpleNamespace(ConnectHandler=lambda **kw:conn)}),patch('cli.complete_login'),patch('cli.enter_enable'),patch('cli.exchange',return_value='OLT#') as ex:
+            with cli.session(dict(OLT,user='u',password='p'),operation=('reboot',NAME,0)) as run:
+                run('show version')
+                run('epon reboot onu interface epon0/1:1')
+            self.assertEqual([call.kwargs['timeout'] for call in ex.call_args_list],[30,30,15])
 if __name__=='__main__':unittest.main()
