@@ -68,3 +68,19 @@ class MapTests(unittest.TestCase):
         self.assertEqual(req.full_url,m.OVERPASS_URL)
         self.assertIn(b'highway',req.data)
         self.assertNotIn(b'192.168',req.data)
+
+    def test_basemaps_and_native_overzoom(self):
+        import urllib.parse
+        lat,lon,z,left,top,_=m.viewport([],51.19594,33.82742,18)
+        self.assertEqual(m.basemap_tiles(0,z,left,top),[])
+        self.assertEqual(m.basemap_tiles(10,z,left,top),[])
+        osm=m.basemap_tiles(1,z,left,top)
+        self.assertTrue(all(t[0].startswith('https://tile.openstreetmap.org/18/') for t in osm))
+        sat=m.basemap_tiles(2,z,left,top)
+        self.assertTrue(1<=len(sat)<=4)
+        self.assertTrue(all('s2cloudless_3857/default/g/14/' in t[0] and t[3]>100 for t in sat))
+        url=m.google_satellite(lat,lon,z)
+        q=urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        self.assertEqual(q['basemap'],['satellite'])
+        self.assertEqual(q['map_action'],['map'])
+        self.assertEqual(q['center'],['51.195940,33.827420'])
