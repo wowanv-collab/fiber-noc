@@ -4,6 +4,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY billing.py manage_users.py security.py scheduler.py app.py bdcom_onu.py snmp.py cli.py mikrotik.py check.py ipcheck.py ./
+RUN chmod 0644 /app/*.py
 # config.json, onu.db та report.txt лежать у /data
 WORKDIR /data
 ENV PYTHONUNBUFFERED=1
