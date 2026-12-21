@@ -177,3 +177,29 @@ def suggest_street(city, street, cities, roads):
     # Separated same-name roads are not automatically assigned to this town.
     if any(distance(pt,other)>1.5 for _,other in candidates[1:]):return None,'ambiguous'
     return pt,'candidate'
+
+EOX_HOST='https://tiles.maps.eox.at'
+EOX_NATIVE_ZOOM=14
+
+def basemap_mode(value):
+    return value if value in (0,1,2) else 0
+
+def basemap_tiles(mode,z,left,top):
+    """Only visible tiles. Overzoom the archival imagery without additional requests."""
+    mode=basemap_mode(mode)
+    if not mode:return []
+    native=min(z,EOX_NATIVE_ZOOM) if mode==2 else z
+    size=256*2**(z-native)
+    n=2**native
+    result=[]
+    for x in range(math.floor(left/size),math.ceil((left+W)/size)):
+        for y in range(math.floor(top/size),math.ceil((top+H)/size)):
+            if not 0<=y<n:continue
+            if mode==1:url=f'https://tile.openstreetmap.org/{native}/{x%n}/{y}.png'
+            else:url=f'{EOX_HOST}/wmts/1.0.0/s2cloudless_3857/default/g/{native}/{y}/{x%n}.jpg'
+            result.append((url,(x*size-left)/W*100,(y*size-top)/H*100,size/W*100,size/H*100))
+    return result
+
+def google_satellite(lat,lon,z):
+    lat,lon=coordinates(lat,lon)
+    return 'https://www.google.com/maps/@?'+urllib.parse.urlencode(dict(api=1,map_action='map',center=f'{lat:.6f},{lon:.6f}',zoom=max(3,min(20,int(z))),basemap='satellite'))
