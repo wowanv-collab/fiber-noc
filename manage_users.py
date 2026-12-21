@@ -1,7 +1,7 @@
 """Offline user administration: run with service stopped; passwords never in argv."""
 import argparse, getpass, json, os, tempfile
 from security import hash_password, accounts
-p=argparse.ArgumentParser(); p.add_argument('user'); p.add_argument('--role',choices=['admin','technician','viewer'],default='viewer'); p.add_argument('--config',default='data/config.json'); a=p.parse_args()
+p=argparse.ArgumentParser(); p.add_argument('user'); p.add_argument('--role',choices=['admin','viewer'],default='viewer'); p.add_argument('--config',default='data/config.json'); a=p.parse_args()
 with open(a.config,encoding='utf8') as f: cfg=json.load(f)
 w=cfg['web']; pw=getpass.getpass('New password (at least 14 characters): ')
 if len(pw)<14 or pw!=getpass.getpass('Repeat password: '): raise SystemExit('Password too short or mismatch')
