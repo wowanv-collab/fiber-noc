@@ -2,3 +2,5 @@ fastapi
 uvicorn
 librouteros
 netmiko
+
+PyMySQL>=1.1,<2
