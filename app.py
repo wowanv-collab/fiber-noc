@@ -428,7 +428,7 @@ def page(body, refresh=True, section="dashboard"):
     logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.8</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.8<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.8 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.9</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.9<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.9 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def login_page(message="",status=200):
@@ -564,7 +564,7 @@ def badge(text, css):
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, view: str = "dashboard", page_size: int = 100, city: str = ""):
+def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, view: str = "dashboard", page_size: int = 100, city: str = "", street: str = ""):
     section = "subscribers" if view=="subscribers" else "dashboard"
     base = "/subscribers" if section=="subscribers" else "/"
     pn=max(1,pn); page_size=page_size if page_size in (100,200,300,400,500) else 100
@@ -574,7 +574,7 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
     city_associations={}
     if city:
         city_associations,_,_=map_snapshot(rows)
-        rows=[r for r in rows if (city_associations[(r['olt'],r['name'])]['city'] or '__unmapped__')==city]
+        rows=[r for r in rows if (city_associations[(r['olt'],r['name'])]['city'] or '__unmapped__')==city and (not street or (city_associations[(r['olt'],r['name'])].get('street') or '__no_street__')==street)]
     e = html.escape
     grade = lambda r: level(r["rx"]) if r["rx"] is not None else ""
     total = len(rows)
@@ -589,10 +589,10 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
               ("Offline", offline, "offline", "#fb7185", "Потребують уваги"),
               ("Слабкий сигнал", weak, "weak", "#fbbf24", "Rx ≤ −24 дБм")]
     body = '<div class="intro"><div><h1>'+("Абоненти та ONU" if section=="subscribers" else "Огляд мережі")+'</h1><div class="muted">Стан абонентських пристроїв та оптичної мережі</div></div><span class="muted">Вебсторінка оновлюється кожні 60 с</span></div>'
-    if city: body += f'<div class="box"><a href="/network-map">← Карта мережі</a> · {e(city if city!="__unmapped__" else "Без прив’язки")}</div>'
+    if city: body += f'<div class="box"><a href="/network-map">← Карта мережі</a> · {e(city if city!="__unmapped__" else "Без прив’язки")}{(" · "+e(street if street!="__no_street__" else "Без вулиці")) if street else ""}</div>'
     body += "".join(f'<div class="box error">{e(k)}: {e(v)}</div>' for k, v in list(ERRORS.items()))
     body += '<div class="cards">' + "".join(
-        f'<a class="box {"selected" if show == key else ""}" style="--tone:{tone}" href="{base}?show={key}&amp;page_size={page_size}&amp;city={e(urllib.parse.quote(city))}">{title}<b>{n}</b><span class="muted">{hint}</span></a>'
+        f'<a class="box {"selected" if show == key else ""}" style="--tone:{tone}" href="{base}?show={key}&amp;page_size={page_size}&amp;city={e(urllib.parse.quote(city))}&amp;street={e(urllib.parse.quote(street))}">{title}<b>{n}</b><span class="muted">{hint}</span></a>'
         for title, n, key, tone, hint in counts) + "</div>"
     body += (f'<div class="box"><div class="summary"><h3>Доступність ONU</h3><strong>{percent:.1f}% online</strong></div>'
              f'<div class="meter" role="img" aria-label="Online {percent:.1f}%"><span style="width:{percent:.2f}%;background:#4ade80"></span><span style="width:{100-percent if current else 0:.2f}%;background:#fb7185"></span></div>'
@@ -622,7 +622,7 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
     size_options=''.join(f'<option value="{n}" {"selected" if page_size==n else ""}>{n}</option>' for n in (100,200,300,400,500))
     body += (f'<div class=box><form action="{base}">{select("olt", "Усі OLT", sorted({r["olt"] for r in rows}), olt)}'
              f'{select("port", "Усі порти", sorted({r["name"].split(":")[0] for r in rows}), port)}'
-             f'<input type=hidden name=city value="{e(city)}"><input type=hidden name=show value="{e(show)}"><input name=q value="{e(q)}" placeholder="IP, MAC, абонент"><label>ONU на сторінці <select name="page_size">{size_options}</select></label><button>Знайти</button>'
+             f'<input type=hidden name=street value="{e(street)}"><input type=hidden name=city value="{e(city)}"><input type=hidden name=show value="{e(show)}"><input name=q value="{e(q)}" placeholder="IP, MAC, абонент"><label>ONU на сторінці <select name="page_size">{size_options}</select></label><button>Знайти</button>'
              f'<a href="{base}" style="align-self:center">Скинути</a></form></div>'
              '<div class="box scroll"><div class="tablehead"><strong>Абонентські пристрої</strong><span class="muted">ONU / EPON</span></div><table><tr><th>Абонент / ONU<th>OLT<th>Стан<th>Rx ONU / OLT, дБм<th>IP / NAS (останній відомий)<th>ONU MAC<th>Client MAC (останній відомий)<th>VLAN (останній відомий)<th>Distance, m<th>Last Active (UTC)</tr>')
     matches=[]
@@ -654,7 +654,7 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
     if not displayed or (pn-1)*page_size>=displayed:
         body += '<tr><td colspan="10" class="empty">Немає ONU за вибраними фільтрами</td></tr>'
     def page_link(n,label):
-        return f'<a class="range" href="?{e(urllib.parse.urlencode(dict(q=q,olt=olt,port=port,show=show,pn=n,page_size=page_size,city=city)))}">{label}</a>'
+        return f'<a class="range" href="?{e(urllib.parse.urlencode(dict(q=q,olt=olt,port=port,show=show,pn=n,page_size=page_size,city=city,street=street)))}">{label}</a>'
     numbers=sorted({1,pages,*range(max(1,pn-2),min(pages,pn+2)+1)})
     links=(page_link(pn-1,'← Назад') if pn>1 else '')+' '.join(page_link(n,n) if n!=pn else f'<span class="range active">{n}</span>' for n in numbers)+(page_link(pn+1,'Далі →') if pn<pages else '')
     summary=f'<div class="pagination"><span>Сторінка {pn} / {pages} · знайдено {displayed} із {total} ONU · показано {min(displayed,(pn-1)*page_size+1) if displayed else 0}–{min(displayed,pn*page_size)}</span><div class="ranges">{links}</div></div>'
@@ -665,8 +665,8 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
 
 
 @app.get("/subscribers", response_class=HTMLResponse)
-def subscribers(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, page_size: int = 100, city: str = ""):
-    return index(q,olt,port,show,pn,"subscribers",page_size,city)
+def subscribers(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, page_size: int = 100, city: str = "", street: str = ""):
+    return index(q,olt,port,show,pn,"subscribers",page_size,city,street)
 
 @app.get("/billing", response_class=HTMLResponse)
 def billing_page(msg:str=""):
@@ -808,7 +808,7 @@ def network_map_page(city:str='',lat:float|None=None,lon:float|None=None,z:int|N
     body=f'<div class="intro"><div><h1>Карта мережі</h1><div class="muted">{e(status)} · групування за населеним пунктом ABillS</div></div><a href="{e(url())}">↻ Оновити</a></div>'
     if msg: body+=f'<div class="box">{e(msg[:180])}</div>'
     body+='<div class="cards">'+''.join(f'<div class="box" style="--tone:{tone}">{title}<b>{n}</b><span class="muted">{hint}</span></div>' for title,n,tone,hint in [('ONU',total,'#62c7ff','Усі зареєстровані'),('Прив’язано',mapped,'#4ade80',f'{len([k for k in groups if k])} населених пунктів'),('На карті',onmap,'#38bdf8',f'{len(placed)} з координатами'),('Offline',offline,'#fb7185','Лише актуальні дані')])+'</div>'
-    body+='<div class="box"><div class="summary"><h3>Географія підключень</h3><div class="ranges">'
+    body+='<div class="box"><div class="summary"><h3>Географія підключень</h3><div class="ranges"><a class="range" href="/network-map/streets">Вулиці</a>'
     body+=f'<a class="range" href="{e(url(z=max(3,z-1)))}">−</a><a class="range" href="{e(url(z=min(18,z+1)))}">+</a><a class="range" href="/network-map?tiles={tiles}">Усі точки</a><a class="range" href="{e(url(tiles=1-tiles))}">'+('Вимкнути OSM' if tiles else 'Увімкнути OpenStreetMap')+'</a></div></div>'
     cx,cy=network_map.project(lat,lon,z)
     body+='<div class="ranges" style="margin-bottom:8px">'
@@ -835,7 +835,7 @@ def network_map_page(city:str='',lat:float|None=None,lon:float|None=None,z:int|N
     body+='<div class="box scroll"><div class="tablehead"><strong>Населені пункти</strong><span class="muted">Остання підтверджена прив’язка офлайн ONU · до 30 днів</span></div><table><tr><th>Населений пункт<th>ONU<th>Online<th>Offline<th>Невідомо<th>На карті<th>Координати</tr>'
     for k,g in sorted(groups.items(),key=lambda x:(not bool(x[0]),-x[1]['offline'],x[1]['label'].casefold())):
         geo=coords.get(k); focus=url(city=k,lat=geo[0],lon=geo[1],z=12) if geo else url(city=k)
-        body+=f'<tr><td><a href="{e(focus if k else link())}">{e(g["label"])}</a><td><a href="{e(link(k))}">{g["total"]}</a><td><a style="color:#86efac" href="{e(link(k,"online"))}">{g["online"]}</a><td><a style="color:#fda4af" href="{e(link(k,"offline"))}">{g["offline"]}</a><td><a href="{e(link(k,"unknown"))}">{g["unknown"]}</a><td>'+('✓' if geo else '—')+'<td>'
+        body+=f'<tr><td><a href="{e(focus if k else link())}">{e(g["label"])}</a>{f'<br><a href="/network-map/streets?{e(urllib.parse.urlencode(dict(city=k)))}">Вулиці →</a>' if k else ''}<td><a href="{e(link(k))}">{g["total"]}</a><td><a style="color:#86efac" href="{e(link(k,"online"))}">{g["online"]}</a><td><a style="color:#fda4af" href="{e(link(k,"offline"))}">{g["offline"]}</a><td><a href="{e(link(k,"unknown"))}">{g["unknown"]}</a><td>'+('✓' if geo else '—')+'<td>'
         if k and admin:
             search='https://www.openstreetmap.org/search?'+urllib.parse.urlencode(dict(query=g['label']+', Україна'))
             body+=f'<form method="post" action="/network-map/location"><input type="hidden" name="city" value="{e(k)}"><input aria-label="Широта" name="lat" type="number" min="-85" max="85" step="any" required placeholder="Широта" value="{geo[0] if geo else ""}" style="width:105px"><input aria-label="Довгота" name="lon" type="number" min="-180" max="180" step="any" required placeholder="Довгота" value="{geo[1] if geo else ""}" style="width:105px"><button>Зберегти</button><a href="{e(search)}" target="_blank" rel="noopener noreferrer">Знайти</a></form>'
@@ -864,6 +864,141 @@ async def network_map_location(request:Request):
     if not await run_in_threadpool(save): return back('Населений пункт не знайдено')
     return back('Координати збережено')
 
+
+STREET_LOCK=threading.Lock()
+STREET_JOB={'running':False,'msg':'','last':0}
+
+def street_back(city='',msg=''):
+    return Response(status_code=303,headers={'Location':'/network-map/streets?'+urllib.parse.urlencode(dict(city=city,msg=msg))})
+
+def street_cache():
+    with closing(db()) as c:
+        return {(r['city'],r['street']):dict(r) for r in c.execute('SELECT * FROM map_street')}
+
+def street_job(city):
+    try:
+        a,coords,_=map_snapshot()
+        cities={k:v for k,v in coords.items() if k in network_map.aggregate(a)}
+        selected=[city] if city else sorted(cities)
+        cache=street_cache()
+        pending=[(k,s) for k in selected if k in cities for s in network_map.street_groups(a,k) if s and (k,s) not in cache]
+        if not pending:
+            message='Немає нових вулиць для пошуку'
+        else:
+            points=[cities[k] for k in sorted({k for k,_ in pending})]
+            roads=network_map.road_index(network_map.fetch_roads(points))
+            records=[]
+            for k,s in pending:
+                pt,status=network_map.suggest_street(k,s,cities,roads)
+                records.append((k,s,*(pt or (None,None)),status,int(time.time())))
+            with closing(db()) as c,c:
+                c.executemany('INSERT OR IGNORE INTO map_street VALUES(?,?,?,?,?,?)',records)
+            message=f'Знайдено кандидатів: {sum(r[4]=="candidate" for r in records)} / {len(records)}. Перевірте і підтвердьте.'
+    except Exception as exc:
+        security.LOG.warning('Street import: %s',type(exc).__name__)
+        message='Не вдалося отримати дороги OSM. Перевірте інтернет або виберіть одне місто. Повторіть пізніше.'
+    finally:
+        with STREET_LOCK: STREET_JOB.update(running=False,msg=message,last=time.monotonic())
+
+@app.get('/network-map/streets')
+def streets_page(city:str='',tiles:int=0,msg:str=''):
+    e=html.escape; a,coords,bs=map_snapshot(); cities=network_map.aggregate(a)
+    city=city if city in cities and city else ''
+    cache=street_cache(); tiles=int(tiles==1)
+    identity=security.IDENTITY.get(); admin=bool(identity and identity[1]=='admin')
+    with STREET_LOCK: job=dict(STREET_JOB)
+    def url(k='',**kw):return '/network-map/streets?'+urllib.parse.urlencode(dict(city=k,tiles=tiles)|kw)
+    def sub(s,state=''):return '/subscribers?'+urllib.parse.urlencode(dict(city=city,street=s or '__no_street__',show=state))
+    body=f'<div class="intro"><div><a href="/network-map">← Карта мережі</a><h1>Карта вулиць</h1><div class="muted">{e(bs)}</div></div><a class="range" href="{e(url(city))}">↻ Оновити</a></div>'
+    if msg or job['msg']:body+=f'<div class="box">{e(msg[:200] or job["msg"])}</div>'
+    if job['running']:body+='<div class="box"><strong>Триває фоновий пошук доріг OSM…</strong><p>Оновіть сторінку для результату.</p></div>'
+    body+='<div class="box"><form method="get" action="/network-map/streets"><label>Населений пункт <select name="city"><option value="">Усі населені пункти</option>'
+    for k,g in sorted(cities.items(),key=lambda x:x[1]['label']):
+        if k:body+=f'<option value="{e(k)}" {"selected" if k==city else ""}>{e(g["label"])}</option>'
+    body+=f'</select></label><input type=hidden name=tiles value="{tiles}"><button>Відкрити</button></form>'
+    if admin:
+        body+=f'<form method="post" action="/network-map/streets/search" style="margin-top:12px"><input type=hidden name=city value="{e(city)}"><label><input type=checkbox name=confirm value=yes required> Дозволити одноразовий запит публічних доріг OSM за межами карти (без адрес абонентів)</label><button {"disabled" if job["running"] else ""}>Знайти координати вулиць</button></form>'
+    body+='<p class="muted">Зовнішній запит містить лише географічні межі району. Назви вулиць зіставляються локально. Кандидати потребують перевірки адміністратором. © <a href="https://www.openstreetmap.org/copyright" rel="noopener noreferrer" target="_blank">OpenStreetMap contributors</a></p></div>'
+    if not city:
+        body+='<div class="box scroll"><table><tr><th>Населений пункт<th>Вулиць<th>На карті<th>Кандидатів<th>Без координат</tr>'
+        for k,g in sorted(cities.items(),key=lambda t:t[1]['label']):
+            if not k:continue
+            ss=network_map.street_groups(a,k); keys=[s for s in ss if s]
+            confirmed=sum(cache.get((k,s),{}).get('status')=='confirmed' for s in keys)
+            candidate=sum(cache.get((k,s),{}).get('status')=='candidate' for s in keys)
+            body+=f'<tr><td><a href="{e(url(k))}">{e(g["label"])}</a><td>{len(keys)}<td>{confirmed}<td>{candidate}<td>{len(keys)-confirmed-candidate}</tr>'
+        return page(body+'</table></div>',False,'map')
+    groups=network_map.street_groups(a,city)
+    placed={s:(r['lat'],r['lon']) for (k,s),r in cache.items() if k==city and s in groups and r['status']=='confirmed'}
+    candidates={s:(r['lat'],r['lon']) for (k,s),r in cache.items() if k==city and s in groups and r['status']=='candidate'}
+    visible=placed|candidates
+    origin=coords.get(city)
+    points=list(visible.values())
+    lat,lon,z,left,top,images=network_map.viewport(points,*(origin or (None,None)),z=13 if origin else None)
+    # Fit to all candidate/confirmed points around the selected locality.
+    if points:lat,lon,z,left,top,images=network_map.viewport(points)
+    body+=f'<div class="box"><div class="summary"><h2>{e(cities[city]["label"])}</h2><a class="range" href="{e(url(city,tiles=1-tiles))}">'+('Вимкнути OSM' if tiles else 'Увімкнути OpenStreetMap')+'</a></div><p>Вулиць: '+str(len([s for s in groups if s]))+' · Підтверджено: '+str(len(placed))+' · Кандидатів: '+str(len(candidates))+'</p>'
+    body+='<div style="position:relative;aspect-ratio:3/2;overflow:hidden;background:#162938;border-radius:8px">'
+    if tiles:
+        for tz,x,y,px,py in images:body+=f'<img alt="" src="https://tile.openstreetmap.org/{tz}/{x}/{y}.png" style="position:absolute;left:{px:.5f}%;top:{py:.5f}%;width:33.334%;height:50.001%">'
+    for s,(plat,plon) in visible.items():
+        x,y=network_map.project(plat,plon,z);px=(x-left)/network_map.W*100;py=(y-top)/network_map.H*100
+        if not(0<=px<=100 and 0<=py<=100):continue
+        g=groups[s];tone='#475569' if s in candidates else '#be123c' if g['offline'] else '#92620c' if g['unknown'] else '#166534'
+        body+=f'<a href="{e(sub(s))}" title="{e(g["label"])} · Online {g["online"]} / Offline {g["offline"]}" style="position:absolute;left:{px:.3f}%;top:{py:.3f}%;transform:translate(-50%,-50%);background:{tone};color:white;border:2px solid white;border-radius:15px;padding:4px 8px;font-size:12px;white-space:nowrap;text-align:center">{g["total"]}{"?" if s in candidates else ""}<small style="display:block">{e(g["label"])}</small></a>'
+    if not visible:body+='<div style="position:absolute;inset:0;display:grid;place-items:center">Знайдіть або додайте координати вулиць.</div>'
+    if tiles:body+='<div style="position:absolute;bottom:0;right:0;background:white;padding:2px 5px;font-size:11px"><a style="color:#155e75" href="https://www.openstreetmap.org/copyright" rel="noopener noreferrer" target="_blank">© OpenStreetMap contributors</a></div>'
+    body+='</div><p class="muted">Зелений — Online; червоний — є Offline; жовтий — невідомий стан; сірий із ? — непідтверджена точка.</p></div>'
+    if admin and candidates:body+=f'<div class="box"><form method="post" action="/network-map/streets/confirm"><input type=hidden name=city value="{e(city)}"><label><input type=checkbox name=confirm value=yes required> Перевірив усі сірі точки цього населеного пункту</label><button>Підтвердити знайдені ({len(candidates)})</button></form></div>'
+    body+='<div class="box scroll"><table><tr><th>Вулиця<th>ONU<th>Online<th>Offline<th>Невідомо<th>Геокодування<th>Координати</tr>'
+    labels={'confirmed':'Підтверджено','candidate':'Кандидат','not_found':'Не знайдено','ambiguous':'Неоднозначно','missing_city':'Немає міста'}
+    for s,g in sorted(groups.items(),key=lambda t:(not bool(t[0]),-t[1]['offline'],t[1]['label'])):
+        r=cache.get((city,s),{}); status=labels.get(r.get('status'),'Не шукали')
+        body+=f'<tr><td><a href="{e(sub(s))}">{e(g["label"])}</a><td>{g["total"]}<td><a href="{e(sub(s,"online"))}">{g["online"]}</a><td><a href="{e(sub(s,"offline"))}">{g["offline"]}</a><td><a href="{e(sub(s,"unknown"))}">{g["unknown"]}</a><td>{status}<td>'
+        if s and admin:
+            body+=f'<form method="post" action="/network-map/streets/save"><input type=hidden name=city value="{e(city)}"><input type=hidden name=street value="{e(s)}"><input aria-label="Широта" name=lat type=number step=any min=-85 max=85 required placeholder="Широта" value="{r["lat"] if r.get("lat") is not None else ""}" style="width:105px"><input aria-label="Довгота" name=lon type=number step=any min=-180 max=180 required placeholder="Довгота" value="{r["lon"] if r.get("lon") is not None else ""}" style="width:105px"><button>Зберегти</button></form>'
+        elif r.get('lat') is not None:body+=f'{r["lat"]:.5f}, {r["lon"]:.5f}'
+        else:body+='—'
+        body+='</tr>'
+    return page(body+'</table></div>',False,'map')
+
+@app.post('/network-map/streets/search')
+async def street_search(request:Request):
+    f=await form_data(request)
+    if f is None:return Response(status_code=403)
+    city=network_map.city_key(f.get('city'))
+    if f.get('confirm')!='yes':return street_back(city,'Потрібне підтвердження')
+    with STREET_LOCK:
+        if STREET_JOB['running'] or STREET_JOB['last'] and time.monotonic()-STREET_JOB['last']<120:
+            return street_back(city,'Пошук виконується або був щойно запущений')
+        STREET_JOB.update(running=True,msg='')
+    threading.Thread(target=street_job,args=(city,),daemon=True).start()
+    return street_back(city,'Запит прийнято')
+
+@app.post('/network-map/streets/save')
+async def street_save(request:Request):
+    f=await form_data(request)
+    if f is None:return Response(status_code=403)
+    city=network_map.city_key(f.get('city')); street=network_map.street_key(f.get('street'))
+    try:lat,lon=network_map.coordinates(f.get('lat'),f.get('lon'))
+    except (ValueError,TypeError):return street_back(city,'Некоректні координати')
+    def save():
+        a,_,_=map_snapshot()
+        if not city or not street or street not in network_map.street_groups(a,city):return False
+        with closing(db()) as c,c:c.execute('INSERT OR REPLACE INTO map_street VALUES(?,?,?,?,?,?)',(city,street,lat,lon,'confirmed',int(time.time())))
+        return True
+    return street_back(city,'Координати збережено' if await run_in_threadpool(save) else 'Вулицю не знайдено')
+
+@app.post('/network-map/streets/confirm')
+async def street_confirm(request:Request):
+    f=await form_data(request)
+    if f is None:return Response(status_code=403)
+    city=network_map.city_key(f.get('city'))
+    if not city or f.get('confirm')!='yes':return street_back(city,'Потрібне підтвердження')
+    def confirm():
+        with closing(db()) as c,c:c.execute("UPDATE map_street SET status='confirmed' WHERE city=? AND status='candidate'",(city,))
+    await run_in_threadpool(confirm)
+    return street_back(city,'Вулиці підтверджено')
 
 @app.get("/onu", response_class=HTMLResponse)
 def onu(olt: str, name: str, days: int = 7):
