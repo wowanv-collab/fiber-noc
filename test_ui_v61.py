@@ -121,3 +121,40 @@ class UI61(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get('/mikrotiks',auth=('view','test'))).status_code,403)
         self.assertEqual((await self.client.get('/subscribers',auth=('view','test'))).status_code,200)
         self.assertNotIn('href="/mikrotiks"',(await self.client.get('/',auth=('view','test'))).text)
+    async def test_traffic_multi_router_roles_history(self):
+        self.app.CFG['mikrotiks'].append(dict(name='CORE2',host='192.0.2.2',user='read',password='test'))
+        auth=('admin','test'); headers={'Origin':'http://test'}
+        page=await self.client.get('/mikrotiks?nas=CORE1',auth=auth)
+        token=re.search(r'name="csrf" value="([a-f0-9]+)"',page.text)[1]
+        self.assertIn('action="/mikrotiks/traffic"',page.text)
+        data={'name':'CORE1','csrf':token,'manual':'sfp1','ports':'ether2'}
+        for user in ('view','tech'):
+            self.assertEqual((await self.client.post('/mikrotiks/traffic',auth=(user,'test'),data=data,headers=headers)).status_code,403)
+        self.assertEqual((await self.client.post('/mikrotiks/traffic',auth=auth,data=data,headers=headers)).status_code,303)
+        self.assertEqual((await self.client.post('/mikrotiks/traffic',auth=auth,data={'name':'CORE2','csrf':token,'manual':'sfp2'},headers=headers)).status_code,303)
+        self.assertEqual(self.app.routers()[0]['traffic_ports'],['ether2','sfp1'])
+        self.assertEqual(self.app.routers()[1]['traffic_ports'],['sfp2'])
+        self.assertEqual(json.loads(Path('config.json').read_text())['mikrotiks'][1]['traffic_ports'],['sfp2'])
+        now=int(time.time())
+        self.app.store_traffic('CORE1','192.0.2.1',[('sfp1',now-120,1e9,2e8),('sfp1',now-60,2e9,3e8)])
+        self.app.store_traffic('CORE1','192.0.2.1',[('sfp1',now-60,6e9,6e9)])
+        self.app.store_traffic('CORE2','192.0.2.2',[('sfp2',now-60,3e9,1e9)])
+        with self.app.closing(self.app.db()) as c:
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM traffic_samples').fetchone()[0],3)
+            self.assertEqual(c.execute('SELECT SUM(n) FROM traffic_rollup WHERE period=300').fetchone()[0],3)
+        for span in ('1h','24h','7d','30d','90d','365d'):
+            r=await self.client.get('/traffic?nas=CORE1&iface=sfp1&span='+span,auth=('view','test'))
+            self.assertEqual(r.status_code,200)
+            self.assertIn('CORE1 / sfp1',r.text)
+            self.assertIn('CORE2',r.text);self.assertIn('sfp2',r.text)
+            self.assertIn('RX peak 2.00 Gbps',r.text)
+        m=self.app.routers()[0]
+        row=dict(id='*1',name='sfp1',running=True,dynamic=False,type='ether',rx=100,tx=200)
+        other=dict(row,name='sfp9')
+        with patch.object(self.app,'read_interfaces',side_effect=[{'sfp1':row,'sfp9':other},{'sfp1':dict(row,rx=7500000100),'sfp9':other}]) as read:
+            with patch.object(self.app.time,'monotonic',side_effect=[100,160]),patch.object(self.app.time,'time',side_effect=[now-30,now]):
+                self.app.collect_traffic(None,m,{'traffic':60})
+                self.app.collect_traffic(None,m,{'traffic':60})
+            self.assertEqual(read.call_count,2)
+        self.assertEqual(self.app.TRAFFIC_LATEST['CORE1','192.0.2.1','sfp1']['rx'],1e9)
+        self.assertNotIn(('CORE1','192.0.2.1','sfp9'),self.app.TRAFFIC_LATEST)
