@@ -88,6 +88,7 @@ class ABillsIndex:
         self.macs=defaultdict(list)
         self.ids=set()
         self.cities=defaultdict(set)
+        self.street_names=defaultdict(set)
         self.nas_map=nas_map or {}
         for raw in rows:
             uid=str(raw.get('id') or '')
@@ -104,10 +105,11 @@ class ABillsIndex:
             address=', '.join(x for x in (city,' '.join(x for x in (val('address_street'),val('address_build')) if x),('кв. '+val('address_flat')) if val('address_flat') else '') if x)
             nas_id=val('nas_id') or '0'
             row=dict(id=uid,name=val('name') or 'UID '+uid,nas=self.nas_map.get(nas_id,''),nas_id=nas_id,
-                     ip=ip,mac=mac,contract=val('contract'),address=address,city=city,
+                     ip=ip,mac=mac,contract=val('contract'),address=address,city=city,street=val('address_street'),
                      tariff='',balance='',status='DHCP disabled' if val('dhcp_disabled') in ('1','True') else 'DHCP запис')
             self.ids.add(uid)
             self.cities[uid].add(' '.join(city.split()).casefold()[:120])
+            if val('address_street'): self.street_names[uid,' '.join(city.split()).casefold()[:120]].add(val('address_street'))
             if ip and mac: self.pairs[ip,mac].append(row)
             if ip: self.ips[ip].append(row)
             if mac: self.macs[mac].append(row)
