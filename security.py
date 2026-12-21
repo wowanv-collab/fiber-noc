@@ -157,8 +157,12 @@ async def protect(request,call_next,cfg):
         response=await call_next(request)
         if request.method=='POST': LOG.info('web action user=%r role=%s path=%s status=%s',user,role,path,response.status_code)
         response=headers(response)
-        if path in ('/network-map','/network-map/streets') and request.method=='GET' and request.query_params.get('tiles')=='1' and response.status_code==200:
-            response.headers['Content-Security-Policy']=response.headers['Content-Security-Policy'].replace("img-src 'self' data:","img-src 'self' data: https://tile.openstreetmap.org")
-            response.headers['Referrer-Policy']='strict-origin-when-cross-origin'
+        if path in ('/network-map','/network-map/streets') and request.method=='GET' and response.status_code==200:
+            mode=request.query_params.get('tiles')
+            if mode=='1':
+                response.headers['Content-Security-Policy']=response.headers['Content-Security-Policy'].replace("img-src 'self' data:","img-src 'self' data: https://tile.openstreetmap.org")
+                response.headers['Referrer-Policy']='strict-origin-when-cross-origin'
+            elif mode=='2':
+                response.headers['Content-Security-Policy']=response.headers['Content-Security-Policy'].replace("img-src 'self' data:","img-src 'self' data: https://tiles.maps.eox.at")
         return response
     finally: IDENTITY.reset(token)
