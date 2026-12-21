@@ -263,7 +263,7 @@ def enter_enable(conn, secret=None):
     raise PermissionError('Enable: privileged prompt not detected after enable')
 
 @contextmanager
-def session(olt, operation=None):
+def session(olt, operation=None, command_timeout=180):
     from netmiko import ConnectHandler
     # Trace after login, never record raw login writes or configured secrets.
     import threading
@@ -289,7 +289,8 @@ def session(olt, operation=None):
         def run(cmd):
             if not allowed_show(cmd) and not allowed_action(olt,operation,cmd):
                 raise ValueError('Command not in approved operation allowlist')
-            text=exchange(conn,cmd,timeout=180)
+            timeout=15 if operation and operation[0]=='reboot' and allowed_action(olt,operation,cmd) else min(command_timeout,30) if operation and operation[0]=='reboot' else command_timeout
+            text=exchange(conn,cmd,timeout=timeout)
             if not privileged(text):
                 raise TimeoutError('CLI output ended without privileged prompt')
             if REJECTED.search(text):
@@ -374,6 +375,7 @@ def verify_live_onu(run,name,mac):
     current=parse_active(raw).get(name)
     if not current or current['mac']!=normalize_mac(mac):
         raise ValueError('live ONU MAC mismatch or ONU offline; no action sent')
+    return current
 
 def known_firmware(olt,run):
     profile=detect_profile(olt,run,force=True)
@@ -381,18 +383,48 @@ def known_firmware(olt,run):
         raise ValueError('unknown actual firmware; no action sent')
     return profile
 
-def reboot_onu(olt,name,mac):
+def uptime_seconds(value):
+    m=re.fullmatch(r'(?:(\d+)\.)?(\d{1,3}):(\d{2}):(\d{2})',str(value or ''))
+    if not m: return None
+    days,hours,mins,secs=(int(v or 0) for v in m.groups())
+    if mins>=60 or secs>=60 or days>36500: return None
+    return days*86400+hours*3600+mins*60+secs
+
+def reboot_confirmed(previous,current,elapsed):
+    # Require a fresh read of the same ONU and a new registration or uptime
+    # reset consistent with the time since the command. Never infer from online alone.
+    if not previous or not current or not previous.get('mac') or previous.get('mac')!=current.get('mac'): return False
+    before=uptime_seconds(previous.get('uptime')); after=uptime_seconds(current.get('uptime'))
+    if after is None or elapsed<0 or after>elapsed+5: return False
+    a=previous.get('registration'); b=current.get('registration')
+    changed=bool(a and b and a!=b and re.match(r'^\d{4}',a) and re.match(r'^\d{4}',b))
+    reset=before is not None and before+elapsed-after>=10
+    return changed or reset
+
+def read_reboot_state(olt,name,mac):
+    with session(olt,command_timeout=25) as run:
+        return verify_live_onu(run,name,mac)
+
+def reboot_onu(olt,name,mac,progress=lambda stage:None):
     op=('reboot',name,0)
     cmd='epon reboot onu interface '+name.lower()
     if not allowed_action(olt,op,cmd): raise PermissionError('ONU reboot not enabled for this OLT')
+    progress('connecting')
     with session(olt,operation=op) as run:
+        progress('firmware')
         known_firmware(olt,run)
-        verify_live_onu(run,name,mac)
-        # No retries or automatic confirmation of unexpected prompts.
-        result=run(cmd)
+        progress('identity')
+        previous=verify_live_onu(run,name,mac)
+        progress('sending')
+        sent_at=time.monotonic()
+        try:
+            result=run(cmd)
+        except (TimeoutError,OSError,EOFError):
+            # The command may already have executed; never resend it.
+            return dict(sent=True,ack=False,previous=previous,sent_at=sent_at)
         if re.search(r'(?im)^\s*(?:error|fail(?:ed|ure)?|not supported|not found|no such)',result):
             raise ValueError('OLT reported an error; check ONU state')
-        return 'Reboot command sent; verify ONU re-registration'
+        return dict(sent=True,ack=True,previous=previous,sent_at=sent_at)
 
 def vlan_state(raw):
     mode=re.search(r'(?im)^\s*VLAN mode\s*:\s*(\S+)',raw)
