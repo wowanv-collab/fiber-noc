@@ -4,6 +4,7 @@ import base64, html, json, os, re, secrets, sqlite3, sys, threading, time, urlli
 import uvicorn
 import security
 import billing
+import network_map
 import ssl
 from fastapi import FastAPI, Request, Query
 from typing import Annotated
@@ -86,6 +87,7 @@ def db():
                 CREATE INDEX IF NOT EXISTS traffic_rollup_expiry ON traffic_rollup(period,bucket);
                 CREATE TABLE IF NOT EXISTS fdb_cache(olt TEXT,name TEXT,mac TEXT,vlan INT,seen INT,PRIMARY KEY(olt,name,mac,vlan));
                 """)
+                c.executescript(network_map.SCHEMA)
                 with c:
                     cols = {r[1] for r in c.execute("PRAGMA table_info(onu)")}
                     for name, kind in (("client_macs", "TEXT"), ("vlans", "TEXT"), ("distance", "INTEGER"), ("last_active", "INTEGER"), ("details", "TEXT"), ("clients", "TEXT"), ("rx_olt", "REAL"), ("client_seen", "INTEGER"),("rx_seen","INTEGER"),("history_seen","INTEGER")):
@@ -415,7 +417,7 @@ def page(body, refresh=True, section="dashboard"):
     meta = '<meta http-equiv="refresh" content="'+str(60 if refresh is True else int(refresh))+'">' if refresh else ""
     identity=security.IDENTITY.get()
     role=identity[1] if identity else "admin"
-    routes=[("dashboard","/","▦","Огляд"),("traffic","/traffic","↗","Трафік"),("subscribers","/subscribers","◉","Абоненти / ONU"),("billing","/billing","▣","Білінг")]
+    routes=[("dashboard","/","▦","Огляд"),("traffic","/traffic","↗","Трафік"),("subscribers","/subscribers","◉","Абоненти / ONU"),("map","/network-map","⌖","Карта мережі"),("billing","/billing","▣","Білінг")]
     if role=="admin":
         routes += [("olts","/olts","▤","OLT"),("mikrotik","/mikrotiks","⌘","MikroTik")]
     if role in ("admin","technician"):
@@ -426,7 +428,7 @@ def page(body, refresh=True, section="dashboard"):
     logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.7</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.7<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.7 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.8</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.8<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.8 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def login_page(message="",status=200):
@@ -562,13 +564,17 @@ def badge(text, css):
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, view: str = "dashboard", page_size: int = 100):
+def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, view: str = "dashboard", page_size: int = 100, city: str = ""):
     section = "subscribers" if view=="subscribers" else "dashboard"
     base = "/subscribers" if section=="subscribers" else "/"
     pn=max(1,pn); page_size=page_size if page_size in (100,200,300,400,500) else 100
     with closing(db()) as c:
         rows = c.execute("SELECT olt,name,mac,online,rx,ips,seen,client_macs,vlans,distance,last_active,rx_seen,client_seen,clients,rx_olt FROM onu ORDER BY online, rx IS NULL, rx,olt,name").fetchall()
     rows = [r for r in rows if r["olt"] in {o["name"] for o in CFG["olts"]}]
+    city_associations={}
+    if city:
+        city_associations,_,_=map_snapshot(rows)
+        rows=[r for r in rows if (city_associations[(r['olt'],r['name'])]['city'] or '__unmapped__')==city]
     e = html.escape
     grade = lambda r: level(r["rx"]) if r["rx"] is not None else ""
     total = len(rows)
@@ -583,9 +589,10 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
               ("Offline", offline, "offline", "#fb7185", "Потребують уваги"),
               ("Слабкий сигнал", weak, "weak", "#fbbf24", "Rx ≤ −24 дБм")]
     body = '<div class="intro"><div><h1>'+("Абоненти та ONU" if section=="subscribers" else "Огляд мережі")+'</h1><div class="muted">Стан абонентських пристроїв та оптичної мережі</div></div><span class="muted">Вебсторінка оновлюється кожні 60 с</span></div>'
+    if city: body += f'<div class="box"><a href="/network-map">← Карта мережі</a> · {e(city if city!="__unmapped__" else "Без прив’язки")}</div>'
     body += "".join(f'<div class="box error">{e(k)}: {e(v)}</div>' for k, v in list(ERRORS.items()))
     body += '<div class="cards">' + "".join(
-        f'<a class="box {"selected" if show == key else ""}" style="--tone:{tone}" href="{base}?show={key}&amp;page_size={page_size}">{title}<b>{n}</b><span class="muted">{hint}</span></a>'
+        f'<a class="box {"selected" if show == key else ""}" style="--tone:{tone}" href="{base}?show={key}&amp;page_size={page_size}&amp;city={e(urllib.parse.quote(city))}">{title}<b>{n}</b><span class="muted">{hint}</span></a>'
         for title, n, key, tone, hint in counts) + "</div>"
     body += (f'<div class="box"><div class="summary"><h3>Доступність ONU</h3><strong>{percent:.1f}% online</strong></div>'
              f'<div class="meter" role="img" aria-label="Online {percent:.1f}%"><span style="width:{percent:.2f}%;background:#4ade80"></span><span style="width:{100-percent if current else 0:.2f}%;background:#fb7185"></span></div>'
@@ -615,7 +622,7 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
     size_options=''.join(f'<option value="{n}" {"selected" if page_size==n else ""}>{n}</option>' for n in (100,200,300,400,500))
     body += (f'<div class=box><form action="{base}">{select("olt", "Усі OLT", sorted({r["olt"] for r in rows}), olt)}'
              f'{select("port", "Усі порти", sorted({r["name"].split(":")[0] for r in rows}), port)}'
-             f'<input type=hidden name=show value="{e(show)}"><input name=q value="{e(q)}" placeholder="IP, MAC, абонент"><label>ONU на сторінці <select name="page_size">{size_options}</select></label><button>Знайти</button>'
+             f'<input type=hidden name=city value="{e(city)}"><input type=hidden name=show value="{e(show)}"><input name=q value="{e(q)}" placeholder="IP, MAC, абонент"><label>ONU на сторінці <select name="page_size">{size_options}</select></label><button>Знайти</button>'
              f'<a href="{base}" style="align-self:center">Скинути</a></form></div>'
              '<div class="box scroll"><div class="tablehead"><strong>Абонентські пристрої</strong><span class="muted">ONU / EPON</span></div><table><tr><th>Абонент / ONU<th>OLT<th>Стан<th>Rx ONU / OLT, дБм<th>IP / NAS (останній відомий)<th>ONU MAC<th>Client MAC (останній відомий)<th>VLAN (останній відомий)<th>Distance, m<th>Last Active (UTC)</tr>')
     matches=[]
@@ -628,6 +635,7 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
                 or (show == "online" and (not r["online"] or time.time()-r["seen"]>max(180,settings(CFG)["status"]*3)))
                 or (show == "offline" and (r["online"] or time.time()-r["seen"]>max(180,settings(CFG)["status"]*3)))
                 or (show == "weak" and (grade(r) not in ("увага", "критично") or not r["online"] or not r["rx_seen"] or time.time()-r["rx_seen"]>settings(CFG)["signal"]*3 or time.time()-r["seen"]>max(180,settings(CFG)["status"]*3)))
+                or (show == "unknown" and time.time()-r["seen"]<=max(180,settings(CFG)["status"]*3))
                 or (show == "matched" and not customer) or (show == "unmatched" and customer)
                 or q.lower() not in f'{r["name"]} {r["mac"]} {r["ips"]} {r["client_macs"]} {r["vlans"]} {json.dumps(customer or {},ensure_ascii=False)}'.lower()):
             continue
@@ -646,7 +654,7 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
     if not displayed or (pn-1)*page_size>=displayed:
         body += '<tr><td colspan="10" class="empty">Немає ONU за вибраними фільтрами</td></tr>'
     def page_link(n,label):
-        return f'<a class="range" href="?{e(urllib.parse.urlencode(dict(q=q,olt=olt,port=port,show=show,pn=n,page_size=page_size)))}">{label}</a>'
+        return f'<a class="range" href="?{e(urllib.parse.urlencode(dict(q=q,olt=olt,port=port,show=show,pn=n,page_size=page_size,city=city)))}">{label}</a>'
     numbers=sorted({1,pages,*range(max(1,pn-2),min(pages,pn+2)+1)})
     links=(page_link(pn-1,'← Назад') if pn>1 else '')+' '.join(page_link(n,n) if n!=pn else f'<span class="range active">{n}</span>' for n in numbers)+(page_link(pn+1,'Далі →') if pn<pages else '')
     summary=f'<div class="pagination"><span>Сторінка {pn} / {pages} · знайдено {displayed} із {total} ONU · показано {min(displayed,(pn-1)*page_size+1) if displayed else 0}–{min(displayed,pn*page_size)}</span><div class="ranges">{links}</div></div>'
@@ -657,8 +665,8 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
 
 
 @app.get("/subscribers", response_class=HTMLResponse)
-def subscribers(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, page_size: int = 100):
-    return index(q,olt,port,show,pn,"subscribers",page_size)
+def subscribers(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, page_size: int = 100, city: str = ""):
+    return index(q,olt,port,show,pn,"subscribers",page_size,city)
 
 @app.get("/billing", response_class=HTMLResponse)
 def billing_page(msg:str=""):
@@ -730,7 +738,7 @@ async def billing_sync(request:Request):
     return billing_back('Запит на фонову синхронізацію прийнято.')
 
 def billing_worker():
-    signature=None; last_attempt=0; next_due=0
+    signature=None; last_attempt=0; next_due=0; next_map=0
     while True:
         b=dict(billing.config(CFG)); now=time.monotonic()
         if b.get('mode')!='abills':
@@ -747,7 +755,114 @@ def billing_worker():
                     last_attempt=time.monotonic()
                     next_due=last_attempt+billing.interval(b)
             except Exception as exc: security.LOG.warning('Billing worker: %s',type(exc).__name__)
+        if now>=next_map:
+            next_map=now+60
+            try: refresh_map_links()
+            except Exception as exc: security.LOG.warning('Map links: %s',type(exc).__name__)
         time.sleep(2)
+
+
+def map_snapshot(rows=None):
+    with closing(db()) as c:
+        if rows is None:
+            rows=c.execute('SELECT olt,name,mac,online,seen,clients FROM onu').fetchall()
+        rows=[r for r in rows if r['olt'] in {o['name'] for o in CFG['olts']}]
+        links={(r['olt'],r['name']):r for r in c.execute('SELECT * FROM onu_billing_link')}
+        coords={r['city']:(r['lat'],r['lon']) for r in c.execute('SELECT * FROM map_location')}
+    index,status=billing.load(cfg=CFG)
+    associations,updates=network_map.associations(rows,links,index,CFG,settings(CFG))
+    return associations,coords,status
+
+def refresh_map_links():
+    # Read from the local cache only. No additional MariaDB, SNMP or Telnet traffic.
+    with closing(db()) as c:
+        rows=c.execute('SELECT olt,name,mac,online,seen,clients FROM onu').fetchall()
+    rows=[r for r in rows if r['olt'] in {o['name'] for o in CFG['olts']}]
+    bi,_=billing.load(cfg=CFG)
+    _,updates=network_map.associations(rows,{},bi,CFG,settings(CFG))
+    with closing(db()) as c,c:
+        c.executemany('INSERT OR REPLACE INTO onu_billing_link VALUES(?,?,?,?,?,?,?)',updates)
+        c.execute('DELETE FROM onu_billing_link WHERE seen<?',(int(time.time())-network_map.LIFETIME,))
+
+
+@app.get('/network-map')
+def network_map_page(city:str='',lat:float|None=None,lon:float|None=None,z:int|None=None,tiles:int=0,msg:str=''):
+    e=html.escape
+    associations,coords,status=map_snapshot()
+    groups=network_map.aggregate(associations)
+    placed={k:coords[k] for k in groups if k and k in coords}
+    if city and city in placed and (lat is None or lon is None):
+        lat,lon=placed[city]; z=12 if z is None else z
+    try: lat,lon,z,left,top,images=network_map.viewport(list(placed.values()),lat,lon,z)
+    except (ValueError,OverflowError): lat,lon,z,left,top,images=network_map.viewport(list(placed.values()))
+    tiles=int(tiles==1)
+    role=security.IDENTITY.get()
+    admin=bool(role and role[1]=='admin')
+    def url(**extra):
+        return '/network-map?'+urllib.parse.urlencode(dict(city=city,lat=round(lat,6),lon=round(lon,6),z=z,tiles=tiles)|extra)
+    def link(k='',state=''):
+        return '/subscribers?'+urllib.parse.urlencode(dict(city=k or '__unmapped__',show=state))
+    total=len(associations); mapped=sum(g['total'] for k,g in groups.items() if k)
+    onmap=sum(groups[k]['total'] for k in placed)
+    offline=sum(g['offline'] for g in groups.values())
+    body=f'<div class="intro"><div><h1>Карта мережі</h1><div class="muted">{e(status)} · групування за населеним пунктом ABillS</div></div><a href="{e(url())}">↻ Оновити</a></div>'
+    if msg: body+=f'<div class="box">{e(msg[:180])}</div>'
+    body+='<div class="cards">'+''.join(f'<div class="box" style="--tone:{tone}">{title}<b>{n}</b><span class="muted">{hint}</span></div>' for title,n,tone,hint in [('ONU',total,'#62c7ff','Усі зареєстровані'),('Прив’язано',mapped,'#4ade80',f'{len([k for k in groups if k])} населених пунктів'),('На карті',onmap,'#38bdf8',f'{len(placed)} з координатами'),('Offline',offline,'#fb7185','Лише актуальні дані')])+'</div>'
+    body+='<div class="box"><div class="summary"><h3>Географія підключень</h3><div class="ranges">'
+    body+=f'<a class="range" href="{e(url(z=max(3,z-1)))}">−</a><a class="range" href="{e(url(z=min(18,z+1)))}">+</a><a class="range" href="/network-map?tiles={tiles}">Усі точки</a><a class="range" href="{e(url(tiles=1-tiles))}">'+('Вимкнути OSM' if tiles else 'Увімкнути OpenStreetMap')+'</a></div></div>'
+    cx,cy=network_map.project(lat,lon,z)
+    body+='<div class="ranges" style="margin-bottom:8px">'
+    for label,dx,dy in [('←',-220,0),('↑',0,-160),('↓',0,160),('→',220,0)]:
+        pl,po=network_map.unproject(cx+dx,cy+dy,z); pl=max(-85,min(85,pl))
+        body+=f'<a class="range" href="{e(url(lat=round(pl,6),lon=round(po,6)))}">{label}</a>'
+    body+='<span class="muted">Масштаб '+str(z)+'</span></div>'
+    body+='<div style="position:relative;aspect-ratio:3/2;overflow:hidden;background-color:#162938;background-image:linear-gradient(#293f50 1px,transparent 1px),linear-gradient(90deg,#293f50 1px,transparent 1px);background-size:8% 12%;border-radius:8px">'
+    if tiles:
+        for tz,x,y,px,py in images:
+            body+=f'<img alt="" src="https://tile.openstreetmap.org/{tz}/{x}/{y}.png" style="position:absolute;left:{px:.5f}%;top:{py:.5f}%;width:33.334%;height:50.001%">'
+    for k,(plat,plon) in placed.items():
+        x,y=network_map.project(plat,plon,z); px=(x-left)/network_map.W*100;py=(y-top)/network_map.H*100
+        if not (0<=px<=100 and 0<=py<=100): continue
+        g=groups[k]; tone='#be123c' if g['offline'] else '#92620c' if g['unknown'] else '#166534'
+        body+=f'<a href="{e(url(city=k,lat=plat,lon=plon,z=max(z,10)))}" title="{e(g["label"])} · Online {g["online"]} / Offline {g["offline"]} / Невідомо {g["unknown"]}" style="position:absolute;z-index:{3 if city==k else 2};left:{px:.3f}%;top:{py:.3f}%;transform:translate(-50%,-50%);text-align:center;background:{tone};color:white;border:2px solid white;border-radius:16px;padding:4px 8px;white-space:nowrap;font-weight:bold;box-shadow:0 2px 8px #0008">{g["total"]}<small style="display:block;font-size:10px">{e(g["label"])}</small></a>'
+    if not placed:
+        body+='<div style="position:absolute;inset:0;display:grid;place-items:center;pointer-events:none"><span style="background:#101925ee;padding:18px;border-radius:8px;text-align:center">Щоб показати ONU на карті, додайте координати населених пунктів у таблиці нижче.</span></div>'
+    if tiles: body+='<div style="position:absolute;bottom:0;right:0;background:#fff;color:#222;padding:2px 5px;z-index:4;font-size:11px">© <a style="color:#155e75" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a> · <a style="color:#155e75" href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener noreferrer">Виправити карту</a></div>'
+    body+='</div><div class="legend" style="margin-top:10px"><span style="color:#4ade80">● Online</span><span style="color:#fb7185">● Є Offline</span><span style="color:#fbbf24">● Є невідомий стан</span></div><p class="muted">OSM необов’язковий: при ввімкненні браузер звертається до зовнішнього сервісу за фрагментами карти. ПІБ, адреси будинків і MAC не передаються.</p></div>'
+    if city in groups and city:
+        g=groups[city]
+        body+=f'<div class="box"><h2>{e(g["label"])}</h2><div class="ranges"><a class="range" href="{e(link(city))}">Усі ONU: {g["total"]}</a><a class="range" href="{e(link(city,"online"))}">Online: {g["online"]}</a><a class="range" href="{e(link(city,"offline"))}">Offline: {g["offline"]}</a><a class="range" href="{e(link(city,"unknown"))}">Невідомо: {g["unknown"]}</a></div></div>'
+    body+='<div class="box scroll"><div class="tablehead"><strong>Населені пункти</strong><span class="muted">Остання підтверджена прив’язка офлайн ONU · до 30 днів</span></div><table><tr><th>Населений пункт<th>ONU<th>Online<th>Offline<th>Невідомо<th>На карті<th>Координати</tr>'
+    for k,g in sorted(groups.items(),key=lambda x:(not bool(x[0]),-x[1]['offline'],x[1]['label'].casefold())):
+        geo=coords.get(k); focus=url(city=k,lat=geo[0],lon=geo[1],z=12) if geo else url(city=k)
+        body+=f'<tr><td><a href="{e(focus if k else link())}">{e(g["label"])}</a><td><a href="{e(link(k))}">{g["total"]}</a><td><a style="color:#86efac" href="{e(link(k,"online"))}">{g["online"]}</a><td><a style="color:#fda4af" href="{e(link(k,"offline"))}">{g["offline"]}</a><td><a href="{e(link(k,"unknown"))}">{g["unknown"]}</a><td>'+('✓' if geo else '—')+'<td>'
+        if k and admin:
+            search='https://www.openstreetmap.org/search?'+urllib.parse.urlencode(dict(query=g['label']+', Україна'))
+            body+=f'<form method="post" action="/network-map/location"><input type="hidden" name="city" value="{e(k)}"><input aria-label="Широта" name="lat" type="number" min="-85" max="85" step="any" required placeholder="Широта" value="{geo[0] if geo else ""}" style="width:105px"><input aria-label="Довгота" name="lon" type="number" min="-180" max="180" step="any" required placeholder="Довгота" value="{geo[1] if geo else ""}" style="width:105px"><button>Зберегти</button><a href="{e(search)}" target="_blank" rel="noopener noreferrer">Знайти</a></form>'
+        elif geo: body+=f'{geo[0]:.5f}, {geo[1]:.5f}'
+        else: body+='—'
+        body+='</tr>'
+    if not groups: body+='<tr><td colspan="7" class="empty">Немає даних ONU</td></tr>'
+    body+='</table></div><p class="muted">Без прив’язки: немає підтвердженого IP+MAC або в ABillS не вказано місто/село. Невідомо: останнє опитування OLT застаріле. Карта не опитує мережу додатково.</p>'
+    return page(body,refresh=False,section='map')
+
+
+@app.post('/network-map/location')
+async def network_map_location(request:Request):
+    f=await form_data(request)
+    if f is None: return Response(status_code=403)
+    def back(msg):
+        return Response(status_code=303,headers={'Location':'/network-map?'+urllib.parse.urlencode(dict(msg=msg))})
+    k=network_map.city_key(f.get('city'))
+    try: lat,lon=network_map.coordinates(f.get('lat'),f.get('lon'))
+    except (ValueError,TypeError): return back('Некоректні координати')
+    def save():
+        a,_,_=map_snapshot()
+        if not k or k not in network_map.aggregate(a): return False
+        with closing(db()) as c,c: c.execute('INSERT OR REPLACE INTO map_location VALUES(?,?,?)',(k,lat,lon))
+        return True
+    if not await run_in_threadpool(save): return back('Населений пункт не знайдено')
+    return back('Координати збережено')
 
 
 @app.get("/onu", response_class=HTMLResponse)
