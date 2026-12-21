@@ -1,0 +1,39 @@
+{
+  "web": {
+    "user": "admin",
+    "password": "CHANGE_ME"
+  },
+  "interval": 300,
+  "mikrotik": {
+    "host": "192.0.2.1",
+    "user": "monitor",
+    "password": "CHANGE_ME",
+    "ppp": false
+  },
+  "telegram": {
+    "token": "",
+    "chat_id": ""
+  },
+  "olts": [],
+  "polling": {
+    "status": 60,
+    "inventory": 900,
+    "signal": 120,
+    "fdb": 300,
+    "optics": 300,
+    "active": 900,
+    "info": 3600,
+    "dhcp": 120,
+    "arp": 180,
+    "ppp": 300,
+    "history": 900,
+    "telnet_workers": 2,
+    "snmp_workers": 3,
+    "nas_workers": 2
+  },
+  "security": {
+    "client_networks": [],
+    "device_networks": [],
+    "require_https": false
+  }
+}

@@ -1,0 +1,2 @@
+id,name,nas,ip,mac,contract,address,tariff,balance,status
+demo-001,Демо Абонент,CORE1,192.0.2.41,02:00:00:00:00:04,004821,Тестова адреса,130/50 Mbps,349 UAH,Active

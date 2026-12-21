@@ -1,0 +1,17 @@
+data/
+data-backup*/
+config.json
+config-*.tmp
+*.db
+*.db-*
+*.sqlite*
+subscribers.csv
+.env
+.env.*
+*.pem
+*.key
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+report.txt
