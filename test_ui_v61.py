@@ -62,6 +62,38 @@ class UI61(unittest.IsolatedAsyncioTestCase):
             r=await self.client.get('/subscribers',params={'city':'тернопіль','show':'offline'},auth=auth)
             self.assertIn('EPON0/1:1',r.text)
 
+    async def test_street_map_save_confirm_and_search_role(self):
+        from billing import ABillsIndex
+        now=int(time.time())
+        b=ABillsIndex([dict(id=42,city='Буринь',name='Test User',address_street='вул. Шевченка',mac='aabbccddee01',ip='192.168.1.3')])
+        client=dict(valid=True,match='MAC+VLAN',mac='aabbccddee01',ip='192.168.1.3',source_seen=now,fdb_seen=now)
+        with self.app.closing(self.app.db()) as c,c:
+            c.execute('UPDATE onu SET clients=?',(json.dumps([client]),))
+            c.execute('INSERT INTO map_location VALUES(?,?,?)',('буринь',51.19,33.82))
+        auth=('admin','test')
+        params={'city':'буринь'}
+        headers={'Origin':'http://test'}
+        with patch.object(self.app.billing,'load',return_value=(b,'ABillS test')):
+            r=await self.client.get('/network-map/streets',params=params,auth=auth)
+            self.assertEqual(r.status_code,200)
+            self.assertIn('Шевченка',r.text)
+            token=re.search(r'name="csrf" value="([a-f0-9]+)"',r.text)[1]
+            for path in ('search','save','confirm'):
+                self.assertEqual((await self.client.post('/network-map/streets/'+path,auth=('view','test'),data={'csrf':token},headers=headers)).status_code,403)
+            with patch.object(self.app.network_map,'fetch_roads',return_value=[dict(type='way',tags={'name':'вулиця Шевченка'},geometry=[dict(lat=51.191,lon=33.821)])]):
+                self.app.street_job('буринь')
+            r=await self.client.get('/network-map/streets',params=params,auth=auth)
+            self.assertIn('Кандидат',r.text)
+            self.assertEqual((await self.client.post('/network-map/streets/confirm',auth=auth,data=dict(city='буринь',csrf=token,confirm='yes'),headers=headers)).status_code,303)
+            r=await self.client.get('/network-map/streets',params=dict(params,tiles=1),auth=('view','test'))
+            self.assertIn('Підтверджено',r.text)
+            self.assertNotIn('action="/network-map/streets/save"',r.text)
+            self.assertIn('tile.openstreetmap.org',r.headers['content-security-policy'])
+            r=await self.client.get('/subscribers',params=dict(params,street='шевченка'),auth=auth)
+            self.assertIn('Test User',r.text)
+            r=await self.client.get('/subscribers',params=dict(params,street='інша'),auth=auth)
+            self.assertNotIn('Test User',r.text)
+
     async def test_firmware_inventory_prefill(self):
         r=await self.client.get('/olts?add_host=192.168.20.240',auth=('admin','test'))
         self.assertEqual(r.status_code,200)
