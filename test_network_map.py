@@ -38,3 +38,33 @@ class MapTests(unittest.TestCase):
             self.assertLessEqual(len(tiles),16)
             self.assertTrue(all(0<=x<2**z and 0<=y<2**z for z,x,y,_,_ in tiles))
             self.assertAlmostEqual(m.unproject(*m.project(lat,lon,z),z)[0],lat,places=4)
+
+    def test_street_grouping_and_local_road_matching(self):
+        self.index=billing.ABillsIndex([dict(id=12,mac='AA:BB:CC:DD:EE:01',ip='192.168.1.2',city='Буринь',address_street='вул. Шевченка')])
+        a,u=self.run_map()
+        self.assertEqual(a[self.key]['street'],'шевченка')
+        self.assertEqual(m.street_groups(a,'буринь')['шевченка']['online'],1)
+        history=dict(zip(('olt','name','mac','uid','city','seen','scope'),u[0]))
+        a,_=self.run_map(dict(self.row,online=0),{self.key:history})
+        self.assertEqual(m.street_groups(a,'буринь')['шевченка']['offline'],1)
+        cities={'буринь':(51.19,33.82),'інше':(51.22,33.82)}
+        roads=m.road_index([dict(type='way',tags={'name':'вулиця Шевченка'},geometry=[dict(lat=51.191,lon=33.821),dict(lat=51.192,lon=33.82)]),dict(type='way',tags={'name':'Шевченка'},geometry=[dict(lat=51.22,lon=33.82)])])
+        pt,status=m.suggest_street('буринь','шевченка',cities,roads)
+        self.assertEqual(status,'candidate')
+        self.assertEqual(pt,(51.192,33.82))
+        self.assertEqual(m.suggest_street('буринь','невідома',cities,roads)[1],'not_found')
+        self.assertEqual(m.suggest_street('буринь','шевченка',cities,{'шевченка':[(51.19,33.82),(51.17,33.82)]})[1],'ambiguous')
+        with self.assertRaises(ValueError): m.region_bbox([(49,25),(51,33)])
+        self.assertNotEqual(m.street_key('пров. Шевченка'),m.street_key('вул. Шевченка'))
+
+    def test_road_fetch_only_bbox(self):
+        import json
+        from unittest.mock import MagicMock
+        opener=MagicMock()
+        opener.open.return_value.__enter__.return_value.read.return_value=json.dumps({'elements':[]}).encode()
+        with patch('network_map.urllib.request.build_opener',return_value=opener):
+            self.assertEqual(m.fetch_roads([(51.19,33.82)]),[])
+        req=opener.open.call_args.args[0]
+        self.assertEqual(req.full_url,m.OVERPASS_URL)
+        self.assertIn(b'highway',req.data)
+        self.assertNotIn(b'192.168',req.data)
