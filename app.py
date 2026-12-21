@@ -12,7 +12,7 @@ from librouteros import connect
 
 from bdcom_onu import level
 from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED, reboot_onu, set_vlan3000, running_backup, vlan_command
-from mikrotik import record, match_clients, read_arp, api_error
+from mikrotik import record, match_clients, read_arp, api_error, read_interfaces, traffic_sample, traffic_ports, MAX_TRAFFIC_PORTS
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 LOCKS = {}
@@ -40,6 +40,9 @@ DB_INIT = threading.Lock()
 DB_READY = False
 CACHE_LOCK = threading.Lock()
 NAS_CACHE = {}
+PORT_CATALOG = {}
+TRAFFIC_BASE = {}
+TRAFFIC_LATEST = {}
 INVENTORY = {}
 FAST_CONFIG = {}
 CLI_CONFIG = {}
@@ -71,6 +74,10 @@ def db():
                 CREATE INDEX IF NOT EXISTS history_ts ON history(ts);
                 CREATE TABLE IF NOT EXISTS olt_rx_history(olt TEXT,name TEXT,ts INT,rx REAL,PRIMARY KEY(olt,name,ts));
                 CREATE INDEX IF NOT EXISTS olt_rx_history_ts ON olt_rx_history(ts);
+                CREATE TABLE IF NOT EXISTS traffic_samples(nas TEXT,host TEXT,iface TEXT,ts INT,rx REAL,tx REAL,PRIMARY KEY(nas,host,iface,ts));
+                CREATE INDEX IF NOT EXISTS traffic_samples_ts ON traffic_samples(ts);
+                CREATE TABLE IF NOT EXISTS traffic_rollup(nas TEXT,host TEXT,iface TEXT,period INT,bucket INT,n INT,rx_sum REAL,tx_sum REAL,rx_peak REAL,tx_peak REAL,PRIMARY KEY(nas,host,iface,period,bucket));
+                CREATE INDEX IF NOT EXISTS traffic_rollup_expiry ON traffic_rollup(period,bucket);
                 CREATE TABLE IF NOT EXISTS fdb_cache(olt TEXT,name TEXT,mac TEXT,vlan INT,seen INT,PRIMARY KEY(olt,name,mac,vlan));
                 """)
                 with c:
@@ -90,6 +97,47 @@ NAS_DUE={}
 def nas_current(m):
     return any(r is m for r in routers())
 
+def clear_traffic(label):
+    PORT_CATALOG.pop(label,None)
+    NAS_DUE.pop((label,'traffic'),None)
+    for cache in (TRAFFIC_BASE,TRAFFIC_LATEST):
+        for k in list(cache):
+            if k[0]==label: cache.pop(k,None)
+
+def store_traffic(label,host,rows):
+    if not rows: return
+    with closing(db()) as c,c:
+        for iface,ts,rx,tx in rows:
+            result=c.execute('INSERT OR IGNORE INTO traffic_samples VALUES(?,?,?,?,?,?)',(label,host,iface,ts,rx,tx))
+            if not result.rowcount: continue
+            for period in (300,3600):
+                c.execute("""INSERT INTO traffic_rollup VALUES(?,?,?,?,?,1,?,?,?,?)
+                ON CONFLICT(nas,host,iface,period,bucket) DO UPDATE SET n=n+1,rx_sum=rx_sum+excluded.rx_sum,tx_sum=tx_sum+excluded.tx_sum,rx_peak=max(rx_peak,excluded.rx_peak),tx_peak=max(tx_peak,excluded.tx_peak)""",
+                          (label,host,iface,period,ts//period*period,rx,tx,rx,tx))
+
+def collect_traffic(api,m,p):
+    label=m.get('name',m['host']); selected=traffic_ports(m.get('traffic_ports'))
+    data=read_interfaces(api,bool(selected))
+    clock=time.monotonic(); ts=int(time.time()); points=[]; missing=[]
+    with CACHE_LOCK:
+        if not nas_current(m): return
+        PORT_CATALOG[label]={'seen':ts,'rows':{k:v for k,v in data.items() if not v['dynamic'] or k in selected}}
+        for iface in selected:
+            key=(label,m['host'],iface)
+            row=data.get(iface)
+            if not row:
+                TRAFFIC_BASE.pop(key,None);TRAFFIC_LATEST[key]={'seen':ts,'running':None,'rx':None,'tx':None}
+                missing.append(iface);continue
+            baseline,rate=traffic_sample(TRAFFIC_BASE.get(key),row,clock,p['traffic'])
+            if baseline is None: TRAFFIC_BASE.pop(key,None)
+            else: TRAFFIC_BASE[key]=baseline
+            TRAFFIC_LATEST[key]={'seen':ts,'running':row['running'],'rx':rate[0] if rate else None,'tx':rate[1] if rate else None}
+            if rate: points.append((iface,ts,*rate))
+            elif row['running'] and baseline is None: missing.append(iface)
+        if missing: ERRORS[label+' traffic']='Missing interface/counters: '+', '.join(missing)[:160]
+        else: ERRORS.pop(label+' traffic',None)
+    store_traffic(label,m['host'],points)
+
 def nas_job(m):
     label=m.get("name",m["host"]); p=settings(CFG); now=time.monotonic()
     signature=tuple(m.get(k) for k in ('host','port','user','password','ppp','tls','ca_file'))
@@ -98,9 +146,11 @@ def nas_job(m):
         if NAS_CONFIG.get(label)!=signature:
             NAS_CONFIG[label]=signature
             for k in NAS_PATHS: NAS_CACHE.pop((label,k),None); NAS_DUE.pop((label,k),None)
+            clear_traffic(label)
         kinds=[k for k in NAS_PATHS if now>=NAS_DUE.get((label,k),0) and (k!='ppp' or m.get('ppp',False))]
+        if now>=NAS_DUE.get((label,'traffic'),0): kinds.insert(0,'traffic')
     if not kinds: return True
-    ok=True
+    ok=True; traffic_ok=False
     try:
         with NAS_LIMIT:
             kwargs={}
@@ -113,6 +163,12 @@ def nas_job(m):
                     with CACHE_LOCK:
                         if not nas_current(m): return True
                     try:
+                        if kind=='traffic':
+                            collect_traffic(api,m,p)
+                            traffic_ok=True
+                            with CACHE_LOCK:
+                                if nas_current(m): NAS_DUE[label,kind]=time.monotonic()+(p['traffic'] if traffic_ports(m.get('traffic_ports')) else 900)
+                            continue
                         rows=[]
                         for x in (read_arp(api) if kind=='arp' else api.path(*NAS_PATHS[kind])):
                             r=record(x,kind,label)
@@ -126,7 +182,7 @@ def nas_job(m):
                         with CACHE_LOCK:
                             if not nas_current(m): return True
                             ERRORS[label+' '+kind]=api_error(exc,m); ok=False
-                            NAS_DUE[label,kind]=time.monotonic()+max(60,p[kind])
+                            NAS_DUE[label,kind]=time.monotonic()+max(60,p[kind] if kind!='traffic' or traffic_ports(m.get('traffic_ports')) else 900)
             finally: api.close()
         with CACHE_LOCK:
             if nas_current(m): ERRORS.pop(label,None)
@@ -135,7 +191,7 @@ def nas_job(m):
             if not nas_current(m): return True
             ERRORS[label]=type(exc).__name__
         return False
-    return ok
+    return ok or traffic_ok
 
 
 def leases():
@@ -311,6 +367,9 @@ def poller():
                     # Bounded chunks; avoid a huge delete transaction on the first run.
                     c.execute('DELETE FROM history WHERE rowid IN (SELECT rowid FROM history WHERE ts<? LIMIT 100000)',(int(time.time())-90*86400,))
                     c.execute('DELETE FROM olt_rx_history WHERE rowid IN (SELECT rowid FROM olt_rx_history WHERE ts<? LIMIT 100000)',(int(time.time())-90*86400,))
+                    c.execute('DELETE FROM traffic_samples WHERE rowid IN (SELECT rowid FROM traffic_samples WHERE ts<? LIMIT 10000)',(int(time.time())-7*86400,))
+                    for period,days in ((300,90),(3600,365)):
+                        c.execute('DELETE FROM traffic_rollup WHERE rowid IN (SELECT rowid FROM traffic_rollup WHERE period=? AND bucket<? LIMIT 10000)',(period,int(time.time())-days*86400))
                 last_cleanup=time.monotonic()
             except Exception as exc: ERRORS['history cleanup']=type(exc).__name__
         time.sleep(2)
@@ -346,7 +405,7 @@ def page(body, refresh=True, section="dashboard"):
     meta = '<meta http-equiv="refresh" content="60">' if refresh else ""
     identity=security.IDENTITY.get()
     role=identity[1] if identity else "admin"
-    routes=[("dashboard","/","▦","Огляд"),("subscribers","/subscribers","◉","Абоненти / ONU"),("billing","/billing","▣","Білінг")]
+    routes=[("dashboard","/","▦","Огляд"),("traffic","/traffic","↗","Трафік"),("subscribers","/subscribers","◉","Абоненти / ONU"),("billing","/billing","▣","Білінг")]
     if role=="admin":
         routes += [("olts","/olts","▤","OLT"),("mikrotik","/mikrotiks","⌘","MikroTik")]
     if role in ("admin","technician"):
@@ -357,7 +416,7 @@ def page(body, refresh=True, section="dashboard"):
     logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.4</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.4<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.4 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.5</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.5<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.5 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def login_page(message="",status=200):
@@ -391,6 +450,85 @@ async def logout(request:Request):
     response=Response(status_code=303,headers={'Location':'/login'})
     response.delete_cookie(security.COOKIE,httponly=True,samesite='strict',secure=request.url.scheme=='https')
     return response
+
+def traffic_rate(value):
+    if value is None: return '—'
+    if value>=1e9: return f'{value/1e9:.2f} Gbps'
+    if value>=1e6: return f'{value/1e6:.1f} Mbps'
+    if value>=1e3: return f'{value/1e3:.1f} Kbps'
+    return f'{value:.0f} bps'
+
+TRAFFIC_RANGE={'1h':3600,'24h':86400,'7d':7*86400,'30d':30*86400,'90d':90*86400,'365d':365*86400}
+
+def traffic_history(label,host,iface,span,now):
+    seconds=TRAFFIC_RANGE[span]
+    # Bound graph complexity while retaining peaks; never draw fabricated zeros.
+    if span in ('1h','24h'):
+        step=60 if span=='1h' else 180
+        sql="""SELECT ts - ts % ? AS t,AVG(rx) rx,AVG(tx) tx,MAX(rx) rx_peak,MAX(tx) tx_peak FROM traffic_samples
+               WHERE nas=? AND host=? AND iface=? AND ts>=? GROUP BY t ORDER BY t"""
+        args=(step,label,host,iface,now-seconds)
+    else:
+        period=300 if span=='7d' else 3600
+        step={'7d':900,'30d':7200,'90d':21600,'365d':86400}[span]
+        sql="""SELECT bucket - bucket % ? AS t,SUM(rx_sum)/SUM(n) rx,SUM(tx_sum)/SUM(n) tx,MAX(rx_peak) rx_peak,MAX(tx_peak) tx_peak
+               FROM traffic_rollup WHERE nas=? AND host=? AND iface=? AND period=? AND bucket>=? GROUP BY t ORDER BY t"""
+        args=(step,label,host,iface,period,now-seconds)
+    with closing(db()) as c: rows=c.execute(sql,args).fetchall()
+    return rows,step
+
+@app.get('/traffic')
+def traffic_page(nas:str='',iface:str='',span:str='24h'):
+    e=html.escape; now=int(time.time())
+    span=span if span in TRAFFIC_RANGE else '24h'
+    configured=[(m.get('name',m['host']),m['host'],port) for m in routers() for port in traffic_ports(m.get('traffic_ports'))]
+    selected=next((item for item in configured if item[0]==nas and item[2]==iface),next((item for item in configured if item[0]==nas),configured[0] if configured else None))
+    body='<div class="intro"><div><h1>Трафік MikroTik</h1><p class="muted">RX / TX · вибрані інтерфейси · інтервал '+str(settings(CFG)['traffic'])+' с</p></div></div>'
+    if not configured:
+        return page(body+'<div class="box"><h3>Порти ще не вибрано</h3><p>Адміністратор може відкрити MikroTik → Редагувати → Моніторинг трафіку та вибрати порти.</p></div>',False,'traffic')
+    body+='<div class="box scroll"><table><tr><th>MikroTik<th>Інтерфейс<th>Стан<th>RX<th>TX<th>Оновлено (UTC)</tr>'
+    with CACHE_LOCK: latest=dict(TRAFFIC_LATEST)
+    for label,host,port in configured:
+        point=latest.get((label,host,port),{})
+        seen=point.get('seen',0); fresh=bool(seen and now-seen<=max(180,settings(CFG)['traffic']*3))
+        status=badge('STALE','w') if not fresh else badge('UP','ok') if point.get('running') else badge('DOWN','off') if point.get('running') is False else badge('Невідомо','w')
+        url='/traffic?'+urllib.parse.urlencode(dict(nas=label,iface=port,span=span))
+        body+='<tr><td>'+e(label)+'<td><a href="'+e(url)+'">'+e(port)+'</a><td>'+status+'<td>'+traffic_rate(point.get('rx') if fresh else None)+'<td>'+traffic_rate(point.get('tx') if fresh else None)+'<td>'+ (time.strftime('%d.%m %H:%M:%S',time.gmtime(seen)) if seen else '—')+'</tr>'
+    body+='</table></div>'
+    label,host,port=selected
+    rows,step=traffic_history(label,host,port,span,now)
+    body+='<div class="chart"><div class="summary"><h3>'+e(label+' / '+port)+'</h3><div class="ranges">'
+    for key in TRAFFIC_RANGE:
+        url='/traffic?'+urllib.parse.urlencode(dict(nas=label,iface=port,span=key))
+        body+='<a class="range '+('active' if key==span else '')+'" href="'+e(url)+'">'+key+'</a>'
+    body+='</div></div>'
+    if rows:
+        top=max(1,max(max(r['rx_peak'],r['tx_peak']) for r in rows))*1.10
+        start=now-TRAFFIC_RANGE[span]
+        def xy(ts,v):return 82+max(0,min(1,(ts-start)/TRAFFIC_RANGE[span]))*790,20+(1-v/top)*205
+        body+='<div class="legend"><span>RX peak '+traffic_rate(max(r['rx_peak'] for r in rows))+'</span><span>TX peak '+traffic_rate(max(r['tx_peak'] for r in rows))+'</span></div><svg viewBox="0 0 900 270" aria-label="RX TX traffic" role="img">'
+        for i in range(5):
+            y=20+i*205/4; v=top*(1-i/4)
+            body+=f'<line x1="82" y1="{y:.1f}" x2="872" y2="{y:.1f}" stroke="#34465f" stroke-dasharray="4 4"/><text x="4" y="{y+4:.1f}" fill="#91a3bc" font-size="11">{traffic_rate(v)}</text>'
+        for i in range(5):
+            x=82+i*790/4; stamp=time.strftime('%d.%m %H:%M' if span in ('1h','24h') else '%d.%m',time.gmtime(start+TRAFFIC_RANGE[span]*i/4))
+            body+=f'<text x="{x:.1f}" y="251" text-anchor="{"start" if i==0 else "end" if i==4 else "middle"}" fill="#91a3bc" font-size="11">{stamp}</text>'
+        for k,color in (('rx','#4ade80'),('tx','#38bdf8')):
+            groups=[]; group=[]
+            for r in rows:
+                if group and r['t']-group[-1]['t']>max(step*2,settings(CFG)['traffic']*3):
+                    groups.append(group);group=[]
+                group.append(r)
+            if group:groups.append(group)
+            for group in groups:
+                coords=[xy(r['t'],r[k]) for r in group]
+                if len(coords)==1:
+                    x,y=coords[0];body+=f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="{color}"/>'
+                else:body+='<polyline fill="none" stroke="'+color+'" stroke-width="2" points="'+' '.join(f'{x:.1f},{y:.1f}' for x,y in coords)+'"/>'
+        body+='</svg><div class="legend"><span><i class="dot green"></i>RX · отримано роутером</span><span><i class="dot" style="color:#38bdf8"></i>TX · передано роутером</span></div><p class="muted">UTC · усереднення '+str(step)+' с · розриви означають відсутність даних</p>'
+    else:body+='<p class="muted">Ще немає парних вимірювань. Перший запит формує базовий лічильник, наступний — швидкість.</p>'
+    body+='</div>'
+    return page(body,True,'traffic')
 
 def badge(text, css):
     return f'<span class="t {css}">{text}</span>'
@@ -744,11 +882,11 @@ def devices_page(msg,edit,nas,section,add_host=""):
     for router in routers():
         nas_name=router.get('name',router['host'])
         st=POLL_STATE.get('nas',{}).get(nas_name)
-        state=badge('Немає даних','w') if not st else badge('OK','ok') if st.get('ok') and time.time()-st.get('finished',0)<=180 else badge('Перевірити','w')
-        body += ('<tr><td><strong>'+e(nas_name)+'</strong><td>'+e(router['host'])+'<td>'+e(str(router.get('port',8728)))+'<td>'+state+'<td><a href="/mikrotiks?nas='+urllib.parse.quote(nas_name,safe='')+'">Редагувати</a>'
+        state=badge('Немає даних','w') if not st else badge('OK','ok') if st.get('ok') and time.time()-st.get('finished',0)<=180 and not any(nas_name+' '+k in ERRORS for k in ('arp','dhcp','ppp','traffic')) else badge('Перевірити','w')
+        body += ('<tr><td><strong>'+e(nas_name)+'</strong><td>'+e(router['host'])+'<td>'+e(str(router.get('port',8728)))+'<td>'+state+'<td><a href="/mikrotiks?nas='+urllib.parse.quote(nas_name,safe='')+'">Редагувати</a><br><a href="/traffic?nas='+urllib.parse.quote(nas_name,safe='')+'">Трафік</a>'
                  +'<form method="post" action="/mikrotiks/delete">'+field('name','',nas_name,'hidden')
                  +'<label><input type="checkbox" name="confirm" value="yes" required> Підтвердити</label> <button>Видалити з панелі</button></form>')
-        for kind in ('arp','dhcp','ppp'):
+        for kind in ('arp','dhcp','ppp','traffic'):
             error=ERRORS.get(nas_name+' '+kind)
             if error:
                 body += '<tr><td colspan="5" class="muted">'+e(kind.upper()+': '+error)+'</td></tr>'
@@ -764,10 +902,21 @@ def devices_page(msg,edit,nas,section,add_host=""):
              + '<label><input type="checkbox" name="tls" value="yes" '+('checked' if m.get('tls') else '')+'> TLS (API-SSL)</label>'
              + '<label><input type="checkbox" name="ppp" value="yes" '+('checked' if m.get('ppp') else '')+'> PPP</label>' 
              + '<button>Зберегти NAS</button></form></div>')
+    if m:
+        label=m.get('name',m['host']); chosen=traffic_ports(m.get('traffic_ports'))
+        with CACHE_LOCK: catalog=dict(PORT_CATALOG.get(label,{}).get('rows',{}))
+        # Preserve selected ports even if currently absent from discovery.
+        for port in chosen: catalog.setdefault(port,{'name':port,'type':'not discovered','running':None})
+        body+='<div class="box"><h3>Моніторинг трафіку · '+e(label)+'</h3><p class="muted">Виберіть до '+str(MAX_TRAFFIC_PORTS)+' інтерфейсів. Динамічні PPP не показуються. Загальний трафік не сумується між trunk та VLAN.</p>'
+        body+='<form method="post" action="/mikrotiks/traffic" style="display:grid">'+field('name','',label,'hidden')
+        if not catalog: body+='<p>Список портів з’явиться після фонового опитування. Можна ввести назви вручну.</p>'
+        for port,row in sorted(catalog.items(),key=lambda kv:(kv[0] not in chosen,kv[0]))[:250]:
+            body+='<label><input type="checkbox" name="ports" value="'+e(port)+'" '+('checked' if port in chosen else '')+'> '+e(port)+' <span class="muted">'+e(str(row.get('type','')))+' · '+('up' if row.get('running') else 'down' if row.get('running') is False else 'unknown')+'</span></label>'
+        body+='<label>Додаткові назви портів (по одній на рядок)<textarea name="manual" rows="3" maxlength="2600" style="display:block;width:100%;background:#0c1521;color:var(--fg);border:1px solid var(--line);border-radius:6px"></textarea></label><button>Зберегти порти</button></form></div>'
     return page(body, refresh=False, section=section)
 
 
-async def form_data(request):
+async def form_data(request,multi=()):
     if not security.same_origin(request): return None
     if request.headers.get('content-type','').split(';')[0] != 'application/x-www-form-urlencoded': return None
     try:
@@ -775,7 +924,7 @@ async def form_data(request):
         if len(raw)>32768: return None
         fields=urllib.parse.parse_qs(raw.decode(),max_num_fields=100,keep_blank_values=True)
         if not secrets.compare_digest(fields.get('csrf',[''])[0],security.csrf_token()): return None
-        return {k:v[0].strip() for k,v in fields.items() if k!='csrf'}
+        return {k:(list(v) if k in multi else v[0].strip()) for k,v in fields.items() if k!='csrf'}
     except (ValueError,UnicodeError): return None
 
 
@@ -912,6 +1061,25 @@ async def save_mikrotik(request: Request):
     save_config()
     return nas_back("NAS збережено; підключення перевіриться під час опитування")
 
+@app.post('/mikrotiks/traffic')
+async def save_traffic_ports(request:Request):
+    global CFG
+    f=await form_data(request,multi=('ports',))
+    if f is None: return Response(status_code=403)
+    label=f.get('name','')
+    items=list(routers()); old=next((m for m in items if m.get('name',m['host'])==label),None)
+    if old is None: return nas_back('MikroTik не знайдено')
+    raw=list(dict.fromkeys(f.get('ports',[])+[n.strip() for n in f.get('manual','').splitlines() if n.strip()]))
+    chosen=traffic_ports(raw)
+    if len(chosen)!=len(raw): return nas_back('Некоректні назви або більше 20 інтерфейсів')
+    with CACHE_LOCK:
+        updated_m=dict(old,traffic_ports=chosen);items[items.index(old)]=updated_m
+        updated=dict(CFG,mikrotiks=items);updated.pop('mikrotik',None)
+        save_config(updated);CFG=updated
+        clear_traffic(label)
+        ERRORS.pop(label+' traffic',None)
+    return Response(status_code=303,headers={'Location':'/mikrotiks?'+urllib.parse.urlencode(dict(nas=label,msg='Порти збережено'))})
+
 @app.post("/mikrotiks/delete")
 async def delete_mikrotik(request: Request):
     global CFG
@@ -931,6 +1099,8 @@ async def delete_mikrotik(request: Request):
         save_config(updated)
         CFG=updated
         NAS_CONFIG.pop(name,None)
+        clear_traffic(name)
+        ERRORS.pop(name+' traffic',None)
         for kind in NAS_PATHS:
             NAS_CACHE.pop((name,kind),None)
             NAS_DUE.pop((name,kind),None)
