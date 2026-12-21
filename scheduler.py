@@ -1,8 +1,8 @@
 """Bounded, staggered polling; no overlapping job for a device."""
 import time, hashlib
 from concurrent.futures import ThreadPoolExecutor
-DEFAULTS=dict(status=60,inventory=900,signal=120,fdb=300,optics=300,active=900,info=3600,dhcp=120,arp=180,ppp=300,history=300,telnet_workers=2,snmp_workers=3,nas_workers=2)
-MINIMUM=dict(status=30,inventory=300,signal=60,fdb=120,optics=120,active=300,info=600,dhcp=60,arp=60,ppp=60,history=60,telnet_workers=1,snmp_workers=1,nas_workers=1)
+DEFAULTS=dict(status=60,inventory=900,signal=120,fdb=300,optics=300,active=900,info=3600,dhcp=120,arp=180,ppp=300,traffic=60,history=300,telnet_workers=2,snmp_workers=3,nas_workers=2)
+MINIMUM=dict(status=30,inventory=300,signal=60,fdb=120,optics=120,active=300,info=600,dhcp=60,arp=60,ppp=60,traffic=60,history=60,telnet_workers=1,snmp_workers=1,nas_workers=1)
 def settings(cfg):
     out={}
     for k,d in DEFAULTS.items():
