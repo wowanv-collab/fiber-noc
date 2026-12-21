@@ -426,7 +426,7 @@ def page(body, refresh=True, section="dashboard"):
     logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.6</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.6<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.6 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.7</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.7<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.7 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def login_page(message="",status=200):
@@ -619,7 +619,7 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
              f'<a href="{base}" style="align-self:center">Скинути</a></form></div>'
              '<div class="box scroll"><div class="tablehead"><strong>Абонентські пристрої</strong><span class="muted">ONU / EPON</span></div><table><tr><th>Абонент / ONU<th>OLT<th>Стан<th>Rx ONU / OLT, дБм<th>IP / NAS (останній відомий)<th>ONU MAC<th>Client MAC (останній відомий)<th>VLAN (останній відомий)<th>Distance, m<th>Last Active (UTC)</tr>')
     matches=[]
-    bi, _ = billing.load()
+    bi, _ = billing.load(cfg=CFG)
     cutoff=int(time.time())-max(600,settings(CFG)['fdb']*3,settings(CFG)['dhcp']*3,settings(CFG)['arp']*3)
     for r in rows:
         customer, _ = billing.match(json.loads(r['clients'] or '[]'),bi,cutoff)
@@ -661,8 +661,8 @@ def subscribers(q: str = "", olt: str = "", port: str = "", show: str = "", pn: 
     return index(q,olt,port,show,pn,"subscribers",page_size)
 
 @app.get("/billing", response_class=HTMLResponse)
-def billing_page():
-    bi, billing_status=billing.load()
+def billing_page(msg:str=""):
+    bi, billing_status=billing.load(cfg=CFG)
     now=time.time(); p=settings(CFG)
     cutoff=now-max(600,p['fdb']*3,p['dhcp']*3,p['arp']*3)
     with closing(db()) as c:
@@ -672,8 +672,83 @@ def billing_page():
     matched=sum(bool(billing.match(json.loads(r['clients'] or '[]'),bi,cutoff)[0]) for r in rows if r['online'] and now-r['seen']<=max(180,p['status']*3))
     body='<div class="intro"><div><h1>Білінг</h1><p class="muted">'+html.escape(billing_status)+'</p></div>'+badge("READ ONLY","ok")+'</div>'
     body+='<div class="cards"><div class="box">Усього ONU<b>'+str(len(rows))+'</b></div><a class="box" style="--tone:#4ade80" href="/subscribers?show=matched">Зіставлено<b>'+str(matched)+'</b></a><a class="box" style="--tone:#fbbf24" href="/subscribers?show=unmatched">Без підтвердження<b>'+str(len(rows)-matched)+'</b></a></div>'
-    body+='<div class="box"><h3>Джерело даних</h3><p>Імпорт CSV з білінгу: <code>data/subscribers.csv</code>. Пряма база даних ще не підключена.</p><p class="muted">IP, DHCP та тарифи змінюються виключно в білінгу. Система не прив’язує абонента, якщо збіг неоднозначний або застарілий.</p><a href="/subscribers">Відкрити абонентів →</a></div>'
+    body+='<div class="box"><h3>Джерело даних</h3><p>ABillS MariaDB або CSV: <code>data/subscribers.csv</code>.</p><p class="muted">IP, DHCP та тарифи змінюються виключно в білінгу. Система не прив’язує абонента, якщо збіг неоднозначний або застарілий.</p><a href="/subscribers">Відкрити абонентів →</a></div>'
+    if msg: body+='<div class="box">'+html.escape(msg)+'</div>'
+    if security.IDENTITY.get() and security.IDENTITY.get()[1]=='admin':
+        b=billing.config(CFG);e=html.escape
+        mode=b.get('mode','csv')
+        body+='<div class="box"><h3>Налаштування підключення ABillS</h3><form method="post" action="/billing/config" class="poll-grid">'
+        body+='<label>Джерело<select name="mode"><option value="csv" '+('selected' if mode=='csv' else '')+'>CSV</option><option value="abills" '+('selected' if mode=='abills' else '')+'>ABillS MariaDB</option></select></label>'
+        for k,label,default,kind in [('host','Локальна IP-адреса MariaDB','','text'),('port','Порт',3306,'number'),('database','База даних','abills','text'),('user','Користувач','fiber_noc','text'),('interval','Інтервал, секунд (300–3600)',300,'number')]:
+            body+='<label>'+e(label)+field(k,label,b.get(k,default),kind)+'</label>'
+        body+='<label>Пароль (порожній — без змін)'+field('password','Новий пароль','','password')+'</label>'
+        body+='<label><span>TLS із перевіркою сертифіката</span><input type="checkbox" name="tls" value="yes" '+('checked' if b.get('tls') else '')+'></label>'
+        mapping='\n'.join(str(k)+'='+v for k,v in (b.get('nas_map') or {}).items())
+        body+='<label style="grid-column:1/-1">Необов’язкова прив’язка NAS ABillS: ID=назва MikroTik (один запис на рядок)<textarea name="nas_map" rows="4" style="background:#0c1521;color:var(--fg);border:1px solid var(--line);border-radius:6px">'+e(mapping)+'</textarea></label>'
+        body+='<p class="muted" style="grid-column:1/-1">Назви NAS: '+e(', '.join(m.get('name',m['host']) for m in routers()))+'. Без прив’язки — тільки унікальний збіг IP та MAC. Для TLS потрібен довірений сертифікат, чинний для вказаної IP.</p><button>Зберегти й синхронізувати</button></form></div>'
+        if mode=='abills': body+='<div class="box"><form method="post" action="/billing/sync"><button>Синхронізувати зараз</button><span class="muted">Один фоновий запит, не раніше ніж за 60 с після останньої спроби.</span></form></div>'
     return page(body,False,"billing")
+
+def billing_back(msg):
+    return Response(status_code=303,headers={'Location':'/billing?'+urllib.parse.urlencode({'msg':msg})})
+
+@app.post('/billing/config')
+async def billing_config_save(request:Request):
+    global CFG
+    f=await form_data(request)
+    if f is None: return Response(status_code=403)
+    mode=f.get('mode')
+    if mode not in ('csv','abills'): return billing_back('Некоректний режим')
+    old=billing.config(CFG); b=dict(old,mode=mode)
+    if mode=='abills':
+        try:
+            import ipaddress
+            host=ipaddress.ip_address(f.get('host',''))
+            if not host.is_private or host.is_loopback or host.is_unspecified or host.is_multicast or host.is_link_local or not security.allowed_device(str(host),CFG): raise ValueError()
+            port=int(f.get('port','3306')); seconds=int(f.get('interval','300'))
+            database=f.get('database',''); user=f.get('user','')
+            password=f.get('password') or old.get('password','')
+            if not 1<=port<=65535 or not 300<=seconds<=3600 or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',database) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',user) or not password or len(password)>1024: raise ValueError()
+            nas_map={}; names={m.get('name',m['host']) for m in routers()}
+            for line in f.get('nas_map','').splitlines():
+                if not line.strip(): continue
+                key,sep,name=line.partition('='); key=key.strip();name=name.strip()
+                if not sep or not key.isdecimal() or not 1<=int(key)<=65535 or name not in names or str(int(key)) in nas_map: raise ValueError()
+                nas_map[str(int(key))]=name
+            b=dict(mode=mode,host=str(host),port=port,database=database,user=user,password=password,interval=seconds,tls=f.get('tls')=='yes',nas_map=nas_map)
+        except (ValueError,TypeError): return billing_back('Перевірте локальну IP, порт, базу, користувача, пароль, інтервал і прив’язку NAS.')
+    updated=dict(CFG,billing=b)
+    save_config(updated);CFG=updated
+    billing.WAKE.set()
+    return billing_back('Збережено. Синхронізація виконується фоново.')
+
+@app.post('/billing/sync')
+async def billing_sync(request:Request):
+    if await form_data(request) is None: return Response(status_code=403)
+    if billing.config(CFG).get('mode')!='abills': return billing_back('ABillS не ввімкнено')
+    billing.WAKE.set()
+    return billing_back('Запит на фонову синхронізацію прийнято.')
+
+def billing_worker():
+    signature=None; last_attempt=0; next_due=0
+    while True:
+        b=dict(billing.config(CFG)); now=time.monotonic()
+        if b.get('mode')!='abills':
+            signature=None; next_due=0
+        else:
+            try:
+                key=billing.db_signature(b)
+                if key!=signature:
+                    signature=key;next_due=0
+                manual=billing.WAKE.is_set()
+                if (now>=next_due or manual) and (not last_attempt or now-last_attempt>=60):
+                    billing.WAKE.clear()
+                    if security.allowed_device(b.get('host'),CFG): billing.refresh_abills(b)
+                    last_attempt=time.monotonic()
+                    next_due=last_attempt+billing.interval(b)
+            except Exception as exc: security.LOG.warning('Billing worker: %s',type(exc).__name__)
+        time.sleep(2)
+
 
 @app.get("/onu", response_class=HTMLResponse)
 def onu(olt: str, name: str, days: int = 7):
@@ -702,13 +777,13 @@ def onu(olt: str, name: str, days: int = 7):
     def tile(label, value, hint, color="#e7eef9"):
         return f'<div class="box onu-tile"><span class="muted">{e(label)}</span><strong style="color:{color}">{val(value)}</strong><span class="muted">{e(hint)}</span></div>'
     body = f'<div class="onu-detail"><p><a href="/subscribers">← Усі ONU</a></p><div class="intro"><div><span class="muted">{e(olt)} / {e(name.split(":")[0])}</span><h1>{e(name)}</h1><span class="muted">Останнє опитування: {stamp(r["seen"])}</span></div><div>{state} <a class="range" href="?{e(urllib.parse.urlencode({"olt":olt,"name":name,"days":days}))}">Оновити</a></div></div>'
-    bi, billing_status = billing.load()
+    bi, billing_status = billing.load(cfg=CFG)
     cutoff=now-max(600,settings(CFG)['fdb']*3,settings(CFG)['dhcp']*3,settings(CFG)['arp']*3)
     customer, matching = billing.match(json.loads(r['clients'] or '[]'),bi,cutoff)
     if stale or not r['online']: customer=None; matching='Немає свіжого підтвердження'
     body += '<div class="box customer-card"><h3>Абонент · білінг</h3><p class="muted">'+e(billing_status+' · '+matching)+'</p>'
     if customer:
-        body += '<h1>'+e(customer['name'])+'</h1><div class="customer-grid">'+''.join('<div><span class="muted">'+e(k)+'</span><br><strong>'+val(customer.get(v))+'</strong></div>' for k,v in [('Договір','contract'),('Адреса','address'),('Тариф','tariff'),('Баланс','balance'),('Статус','status')])+'</div>'
+        body += '<h1>'+e(customer['name'])+'</h1><div class="customer-grid">'+''.join('<div><span class="muted">'+e(k)+'</span><br><strong>'+val(customer.get(v))+'</strong></div>' for k,v in ([('UID','id'),('Договір','contract'),('Населений пункт','city'),('Адреса','address'),('DHCP запис','status')] if billing.config(CFG).get('mode')=='abills' else [('Договір','contract'),('Адреса','address'),('Тариф','tariff'),('Баланс','balance'),('Статус','status')]))+'</div>'
     body += '</div>'
     if stale:
         body += '<div class="box error">Дані застарілі або OLT недоступна. Показано останні відомі значення.</div>'
@@ -1391,6 +1466,7 @@ if __name__ == "__main__":
     with closing(db()): pass
     threading.Thread(target=alert_worker,daemon=True).start()
     threading.Thread(target=poller, daemon=True).start()
+    threading.Thread(target=billing_worker, daemon=True).start()
     tls = CFG['web'].get('tls', {})
     if CFG.get('security',{}).get('require_https') and not (tls.get('cert') and tls.get('key')):
         sys.exit('HTTPS requires web.tls.cert and web.tls.key')
