@@ -158,3 +158,45 @@ class UI61(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(read.call_count,2)
         self.assertEqual(self.app.TRAFFIC_LATEST['CORE1','192.0.2.1','sfp1']['rx'],1e9)
         self.assertNotIn(('CORE1','192.0.2.1','sfp9'),self.app.TRAFFIC_LATEST)
+    async def test_reboot_job_single_submission_and_role(self):
+        target=self.app.CFG['olts'][0]; target.update(user='read',allow_reboot=True)
+        auth=('admin','test'); headers={'Origin':'http://test'}
+        page=await self.client.get('/onu?olt=OLT-01&name=EPON0/1:1',auth=auth)
+        token=re.search(r'name="csrf" value="([a-f0-9]+)"',page.text)[1]
+        data={'olt':'OLT-01','name':'EPON0/1:1','mac':'020000000003','confirm':'yes','csrf':token}
+        self.assertEqual((await self.client.post('/onu/reboot',auth=('view','test'),data=data,headers=headers)).status_code,403)
+        with patch.object(self.app.REBOOT_POOL,'submit') as submit:
+            result=await self.client.post('/onu/reboot',auth=auth,data=data,headers=headers)
+            self.assertEqual(result.status_code,303)
+            url=result.headers['location']
+            dupe=await self.client.post('/onu/reboot',auth=auth,data=data,headers=headers)
+            self.assertEqual(dupe.headers['location'],url)
+            submit.assert_called_once()
+        self.assertEqual((await self.client.get(url,auth=('view','test'))).status_code,403)
+        self.assertIn('content="5"',(await self.client.get(url,auth=auth)).text)
+        self.assertIn('стан останнього reboot',(await self.client.get('/onu?olt=OLT-01&name=EPON0/1:1',auth=auth)).text)
+        job=url.split('=')[-1]
+        previous=dict(mac=data['mac'],uptime='1.00:00:00',registration='1970.01.01.00:00:00')
+        fresh=dict(previous,uptime='0.00:00:15',registration='1970.01.02.00:00:00')
+        def send(olt,name,mac,progress):
+            progress('sending')
+            return dict(sent=True,ack=False,previous=previous,sent_at=time.monotonic()-30)
+        with patch.object(self.app,'reboot_onu',side_effect=send) as run,patch.object(self.app,'read_reboot_state',return_value=fresh) as read,patch.object(self.app.time,'sleep'):
+            self.app.reboot_worker(job,target,data,'admin')
+            run.assert_called_once(); read.assert_called_once()
+        result=await self.client.get(url,auth=auth)
+        self.assertIn('Перереєстрацію ONU підтверджено',result.text)
+        self.assertIn('0.00:00:15',result.text)
+        self.assertNotIn('content="5"',result.text)
+    async def test_multi_chart_page(self):
+        self.app.CFG['mikrotiks'][0]['traffic_ports']=['sfp1','sfp2']
+        self.app.CFG['mikrotiks'].append(dict(name='CORE2',host='192.0.2.2',traffic_ports=['sfp1']))
+        keys=[json.dumps(['CORE1','sfp1'],separators=(',',':')),json.dumps(['CORE2','sfp1'],separators=(',',':'))]
+        now=int(time.time())
+        self.app.store_traffic('CORE1','192.0.2.1',[('sfp1',now-60,1e9,2e8)])
+        self.app.store_traffic('CORE2','192.0.2.2',[('sfp1',now-60,2e9,3e8)])
+        result=await self.client.get('/traffic',params=[('charts',k) for k in keys]+[('span','1h')],auth=('view','test'))
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(result.text.count('aria-label="RX TX traffic"'),2)
+        self.assertIn('RX peak 1.00 Gbps',result.text);self.assertIn('RX peak 2.00 Gbps',result.text)
+        self.assertIn('charts=',result.text)
