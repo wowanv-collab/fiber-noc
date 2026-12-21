@@ -69,6 +69,8 @@ def db():
                 CREATE TABLE IF NOT EXISTS history(olt TEXT, name TEXT, ts INT, rx REAL);
                 CREATE INDEX IF NOT EXISTS hi ON history(olt, name, ts);
                 CREATE INDEX IF NOT EXISTS history_ts ON history(ts);
+                CREATE TABLE IF NOT EXISTS olt_rx_history(olt TEXT,name TEXT,ts INT,rx REAL,PRIMARY KEY(olt,name,ts));
+                CREATE INDEX IF NOT EXISTS olt_rx_history_ts ON olt_rx_history(ts);
                 CREATE TABLE IF NOT EXISTS fdb_cache(olt TEXT,name TEXT,mac TEXT,vlan INT,seen INT,PRIMARY KEY(olt,name,mac,vlan));
                 """)
                 with c:
@@ -190,7 +192,12 @@ def update_olt(olt, onus=(), cli=None, signal=False):
                 meta.update({k:v for k,v in src.items() if v is not None and k not in ('mac','online') and v!='N/A'})
             if name.split(':')[0] in ports: meta['pon_optics']=ports[name.split(':')[0]]; meta['pon_seen']=now
             if name in cli.get('active',{}): meta['active_seen']=now
-            if name in rx_olt: meta['rx_olt_seen']=now
+            if name in rx_olt:
+                meta['rx_olt_seen']=now
+                prev_sample=meta.get('rx_olt_history_seen')
+                if online and rx_olt[name] is not None and (not prev_sample or now-prev_sample>=p['history']):
+                    c.execute('INSERT OR IGNORE INTO olt_rx_history VALUES(?,?,?,?)',(label,name,now,rx_olt[name]))
+                    meta['rx_olt_history_seen']=now
             value=(prev['rx'] if same else None) if online else None
             rx_seen=prev['rx_seen'] if same else None; hist_seen=prev['history_seen'] if same else None
             if signal and o.get('rx') is not None and online:
@@ -283,6 +290,7 @@ def poller():
                 with closing(db()) as c,c:
                     # Bounded chunks; avoid a huge delete transaction on the first run.
                     c.execute('DELETE FROM history WHERE rowid IN (SELECT rowid FROM history WHERE ts<? LIMIT 100000)',(int(time.time())-90*86400,))
+                    c.execute('DELETE FROM olt_rx_history WHERE rowid IN (SELECT rowid FROM olt_rx_history WHERE ts<? LIMIT 100000)',(int(time.time())-90*86400,))
                 last_cleanup=time.monotonic()
             except Exception as exc: ERRORS['history cleanup']=type(exc).__name__
         time.sleep(2)
@@ -297,22 +305,38 @@ async def auth(request: Request, call_next):
 
 
 CSS = """
-.customer-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:14px;margin-top:12px}.customer-card h1{font-size:25px;color:#e7eef9}.customer-card{border-left:3px solid #38bdf8}
-
-:root{color-scheme:dark;--bg:#0b1120;--card:#111c2e;--fg:#e7eef9;--mut:#91a3bc;--line:#24344b;--accent:#62c7ff}*{box-sizing:border-box}body{font:14px/1.5 system-ui,sans-serif;margin:0;background:var(--bg);color:var(--fg)}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-header{position:sticky;top:0;z-index:5;background:#101a2b;border-bottom:1px solid var(--line);padding:16px 28px;display:flex;align-items:center;justify-content:space-between;gap:16px}.brand{display:flex;align-items:center;gap:12px;color:var(--fg);font-size:18px;font-weight:750}.logo{background:#163c58;color:#7dd3fc;border:1px solid #285878;border-radius:10px;padding:8px 10px;font-size:13px;letter-spacing:1px}.sub{display:block;font-size:11px;color:var(--mut);font-weight:500;letter-spacing:1px}nav{display:flex;gap:18px;align-items:center}nav a{color:var(--mut);font-weight:600}.readonly{font-size:11px;color:#86efac;border:1px solid #24523e;border-radius:6px;padding:5px 9px;white-space:nowrap}
-main{max-width:1600px;margin:auto;padding:28px}.intro{display:flex;justify-content:space-between;align-items:end;gap:12px;margin-bottom:22px}h1{font-size:29px;letter-spacing:-.8px;margin:0}h2,h3{margin:0 0 12px;font-size:17px}.muted{color:var(--mut);font-size:12px}.box{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:18px;margin-bottom:16px}.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}.cards .box{margin:0;color:var(--mut);position:relative;overflow:hidden;border-top:3px solid var(--tone,#62c7ff)}.cards .box:hover{background:#17243a;text-decoration:none}.cards b{display:block;font-size:36px;line-height:1.25;color:var(--fg);margin:8px 0;font-variant-numeric:tabular-nums}.cards .selected{outline:2px solid var(--tone,#62c7ff);outline-offset:-2px}.meter{height:9px;display:flex;overflow:hidden;border-radius:9px;background:#26354b;margin:12px 0}.meter span{display:block}.summary{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.legend{display:flex;gap:18px;color:var(--mut);flex-wrap:wrap}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:currentColor}.green{color:#4ade80}.red{color:#fb7185}.amber{color:#fbbf24}form{display:flex;gap:10px;flex-wrap:wrap;align-items:center}input,select,button{font:inherit;padding:10px 12px;border:1px solid #34465f;border-radius:8px;background:#0c1627;color:var(--fg);min-width:0}input::placeholder{color:var(--mut)}input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}input[name=q]{flex:1;min-width:160px}button{background:#2563eb;border-color:#3976f5;color:white;font-weight:650;cursor:pointer}button:hover{background:#1d4ed8}form[action='/olts/delete'] button{background:#502437;border-color:#814052}table{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}td,th{padding:13px 12px;border-bottom:1px solid var(--line);text-align:left}th{color:var(--mut);font-size:11px;letter-spacing:.6px;text-transform:uppercase;background:#152238}tr:last-child td{border-bottom:0}tr:hover td{background:#17253a}td:first-child a{font-weight:700}td:last-child{font-family:ui-monospace,monospace;font-size:12px;color:var(--mut)}.scroll{overflow-x:auto;padding:0}.tablehead{padding:17px 18px;display:flex;justify-content:space-between;align-items:center;gap:10px}.t{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:6px;font-weight:650;font-size:12px}.ok{background:#123d31;color:#86efac}.w{background:#46351c;color:#fcd34d}.c{background:#472333;color:#fda4af}.off{background:#402636;color:#fda4af}.empty{padding:28px;text-align:center;color:var(--mut)}.error{border-left:3px solid #fb7185;color:#fecdd3}.foot{color:var(--mut);font-size:12px;text-align:center;padding:12px}.chart{padding:20px;background:var(--card);border:1px solid var(--line);border-radius:13px}.chart svg{display:block;margin-top:18px;max-height:380px} @media(max-width:760px){header{padding:12px 15px;flex-wrap:wrap}nav{gap:12px}.readonly{display:none}main{padding:16px}.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.cards .box{padding:12px}.cards b{font-size:28px}.intro{align-items:start;flex-direction:column}h1{font-size:24px}form input,form select{flex:1 1 130px}td,th{padding:10px}}
-.onu-detail{max-width:1200px;margin:auto}.onu-tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}.onu-tile{margin:0;display:flex;flex-direction:column;gap:9px;min-width:0}.onu-tile strong{font-size:23px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.onu-info{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:18px}.info-row{display:grid;grid-template-columns:minmax(95px,1fr) minmax(0,2fr);gap:14px;padding:12px 0;border-bottom:1px solid var(--line)}.info-row:last-child{border:0}.info-row span{color:var(--mut)}.info-row strong{overflow-wrap:anywhere;font-size:13px;text-align:right}.ranges{display:flex;gap:5px;flex-wrap:wrap}.range{display:inline-block;padding:5px 10px;border:1px solid var(--line);border-radius:7px;color:var(--mut)}.range.active{color:var(--accent);border-color:var(--accent);background:#16334b}@media(max-width:760px){.onu-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.onu-info{grid-template-columns:1fr}.onu-tile strong{font-size:18px}}
+:root{color-scheme:dark;--bg:#0b111b;--card:#131e2c;--fg:#e5eaf2;--mut:#8fa1b8;--line:#283545;--accent:#79d4ff;--blue:#246b9a}
+*{box-sizing:border-box}body{font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,sans-serif;margin:0;background:var(--bg);color:var(--fg)}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}h1{font-size:28px;letter-spacing:-.8px;margin:0;font-weight:720}h2{font-size:22px;letter-spacing:-.4px;margin:0 0 8px}h3{font-size:15px;margin:0 0 12px}p{margin:8px 0 14px}.muted{color:var(--mut);font-size:12px}
+.shell{display:grid;grid-template-columns:224px minmax(0,1fr);min-height:100vh}.sidebar{position:sticky;top:0;height:100vh;overflow:auto;background:#0e1723;border-right:1px solid var(--line);display:flex;flex-direction:column;padding:18px 12px}.brand{display:flex;align-items:center;gap:10px;color:var(--fg);font-size:22px;font-weight:800;letter-spacing:-1px;padding:5px 8px 26px;white-space:nowrap}.brand:hover{text-decoration:none}.brand b{color:#6ed4ff}.logo{background:#173b53;border:1px solid #285879;color:#81d9ff;display:grid;place-items:center;width:36px;height:36px;border-radius:9px;font-size:15px;letter-spacing:0}.sub{display:block;color:var(--mut);font-size:10px;letter-spacing:1px;font-weight:600}.sidebar nav{display:grid;gap:5px}.nav-label{font-size:10px;text-transform:uppercase;letter-spacing:1.3px;color:#72859b;margin:18px 10px 6px}.nav-link{color:#a0b1c5;display:flex;align-items:center;gap:10px;border-radius:7px;padding:11px 10px;font-weight:570;font-size:13px}.nav-link:hover,.nav-link.active{background:#183347;color:#8bdcff;text-decoration:none}.nav-link.active{box-shadow:inset 3px 0 #50b9ef}.nav-icon{width:20px;text-align:center;font-size:17px;line-height:1}.sidebar-bottom{margin-top:auto;padding:18px 10px 5px;color:var(--mut);font-size:11px}
+.workspace{min-width:0}.topbar{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 24px;background:#101925;border-bottom:1px solid var(--line)}.topbar strong{font-size:13px}.topbar-status{display:flex;gap:10px;align-items:center}.readonly{font-size:11px;color:#8ce5b1;background:#133327;border:1px solid #286347;border-radius:6px;padding:5px 8px;white-space:nowrap}.version{font-size:11px;color:#86a7bf}
+main{max-width:1800px;margin:auto;padding:24px}.intro{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:20px}.box,.chart{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:17px;margin-bottom:14px;min-width:0}.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}.cards .box{margin:0;color:var(--mut);position:relative;overflow:hidden}.cards .box:after{content:"";width:7px;height:7px;border-radius:50%;position:absolute;top:20px;right:17px;background:var(--tone)}.cards .box:hover{background:#1b2b3c;text-decoration:none}.cards b{display:block;font-size:32px;line-height:1.25;font-weight:730;color:var(--tone);margin:10px 0;font-variant-numeric:tabular-nums;letter-spacing:-1px}.cards .selected{outline:1px solid var(--tone)}.meter{height:9px;display:flex;overflow:hidden;border-radius:6px;background:#243345;margin:14px 0}.meter span{display:block}.summary,.legend{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.legend{justify-content:start;color:var(--mut);font-size:12px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:currentColor}.green{color:#4ade80}.red{color:#fb7185}.amber{color:#fbbf24}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:14px}.device-row{display:flex;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding:10px 0}.device-row:last-child{border:0}.device-row strong{font-weight:600}.device-row small{display:block;color:var(--mut)}
+form{display:flex;gap:9px;flex-wrap:wrap;align-items:center}input,select,button{font:inherit;padding:9px 12px;border:1px solid #35455a;border-radius:6px;background:#0c1521;color:var(--fg);min-width:0}input::placeholder{color:var(--mut)}input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}input[name=q]{flex:1;min-width:150px}button{background:#246b9a;border-color:#3b83b7;color:#eaf7ff;font-weight:650;cursor:pointer}button:hover{background:#2c80b6}form[action='/olts/delete'] button{background:#492637;border-color:#754253;font-size:12px}
+table{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}td,th{padding:11px 12px;border-bottom:1px solid var(--line);text-align:left}th{color:#a7b7cb;font-size:10px;letter-spacing:.55px;text-transform:uppercase;background:#162333;font-weight:650}tr:last-child td{border-bottom:0}tr:hover td{background:#182b3b}td{font-size:12px}td:first-child a{font-weight:700;color:#c5eaff}td:last-child{font-size:12px;color:var(--mut)}.scroll{overflow-x:auto;padding:0}.scroll>h3,.scroll>p{margin:14px}.tablehead{padding:15px 17px;display:flex;justify-content:space-between;align-items:center;gap:10px}.t{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:5px;font-weight:650;font-size:11px;white-space:nowrap}.ok{background:#133d30;color:#86efac}.w{background:#47361c;color:#fcd34d}.c,.off{background:#44252e;color:#fda4af}.empty{padding:28px;text-align:center;color:var(--mut)}.error{border-left:3px solid #fb7185;color:#fecdd3}.foot{color:var(--mut);font-size:11px;text-align:center;padding:14px}.chart svg{display:block;margin-top:16px;max-height:350px}
+.onu-detail{max-width:1350px;margin:auto}.onu-tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}.onu-tile{margin:0;display:flex;flex-direction:column;gap:7px}.onu-tile strong{font-size:23px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.onu-tile:nth-child(4) strong{font-size:16px}.onu-info{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}.info-row{display:grid;grid-template-columns:minmax(95px,1fr) minmax(0,2fr);gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}.info-row:last-child{border:0}.info-row span{color:var(--mut)}.info-row strong{overflow-wrap:anywhere;font-size:13px;text-align:right}.ranges{display:flex;gap:5px;flex-wrap:wrap}.range{display:inline-block;padding:5px 10px;border:1px solid var(--line);border-radius:6px;color:var(--mut)}.range.active{color:var(--accent);border-color:#396b8b;background:#19364b}.customer-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:14px;margin-top:14px}.customer-card h1{font-size:25px}.customer-card{border-left:3px solid #38bdf8}.poll-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:13px;align-items:end}.poll-grid label{display:grid;gap:4px;color:var(--mut)}.poll-grid input{width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#a9bdd0}.diagnostic-actions{display:flex;flex-wrap:wrap;gap:8px}.diagnostic-actions form{display:inline-flex}
+@media(max-width:1000px){.shell{grid-template-columns:180px minmax(0,1fr)}main{padding:16px}.sidebar{padding:14px 8px}.brand{font-size:19px}.cards b{font-size:27px}.onu-tile strong{font-size:19px}}
+@media(max-width:760px){.shell{grid-template-columns:1fr}.sidebar{position:relative;height:auto;border-right:0;border-bottom:1px solid var(--line);padding:8px 12px}.brand{padding:4px 0 10px}.sidebar nav{display:flex;overflow:auto;gap:5px}.nav-link{white-space:nowrap;padding:8px}.nav-label,.sidebar-bottom{display:none}.topbar{padding:10px 12px}.topbar .version{display:none}.cards,.onu-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.split,.onu-info{grid-template-columns:1fr}.intro{align-items:start;flex-direction:column}main{padding:13px}h1{font-size:24px}.cards b{font-size:28px}td,th{padding:10px}}
 
 """
 
 
-def page(body, refresh=True):
+def page(body, refresh=True, section="dashboard"):
     body = security.add_csrf(body)
     meta = '<meta http-equiv="refresh" content="60">' if refresh else ""
+    identity=security.IDENTITY.get()
+    role=identity[1] if identity else "admin"
+    routes=[("dashboard","/","▦","Огляд"),("subscribers","/subscribers","◉","Абоненти / ONU"),("billing","/billing","▣","Білінг")]
+    if role=="admin":
+        routes += [("olts","/olts","▤","OLT"),("mikrotik","/mikrotiks","⌘","MikroTik")]
+    if role in ("admin","technician"):
+        routes += [("diagnostics","/diagnostics","⌁","Діагностика")]
+    if role=="admin": routes += [("polling","/polling","⚙","Опитування")]
+    nav="".join(f'<a class="nav-link {"active" if section==key else ""}" href="{url}" {"aria-current=page" if section==key else ""}><span class="nav-icon" aria-hidden="true">{icon}</span>{label}</a>' for key,url,icon,label in routes)
+    title=next((label for key,url,icon,label in routes if key==section),"Fiber NOC")
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>Fiber NOC · Моніторинг</title>
-<style>{CSS}</style></head><body><header><a class="brand" href="/"><span class="logo">NOC</span><span>Fiber Monitor<span class="sub">NETWORK OPERATIONS</span></span></a><nav><a href="/">Огляд мережі</a><a href="/olts">Налаштування</a><a href="/diagnostics">Діагностика</a><a href="/polling">Polling</a><span class="readonly">● READ ONLY</span></nav></header><main>{body}<footer class="foot">Fiber NOC · BDCOM EPON / MikroTik · Моніторинг без зміни обладнання</footer></main></body></html>""")
+<meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.1 PREVIEW</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.1<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(role)}</span><span class="readonly">● MONITORING · READ ONLY</span></div></header><main>{body}<footer class="foot">Fiber NOC 6.1 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def badge(text, css):
@@ -320,7 +344,9 @@ def badge(text, css):
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1):
+def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, view: str = "dashboard"):
+    section = "subscribers" if view=="subscribers" else "dashboard"
+    base = "/subscribers" if section=="subscribers" else "/"
     pn=max(1,pn); page_size=100
     with closing(db()) as c:
         rows = c.execute("SELECT olt,name,mac,online,rx,ips,seen,client_macs,vlans,distance,last_active,rx_seen,client_seen,clients,rx_olt FROM onu ORDER BY online, rx IS NULL, rx,olt,name").fetchall()
@@ -332,29 +358,46 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
     online = sum(bool(r["online"]) for r in current)
     offline = len(current) - online
     unknown=total-len(current)
-    weak = sum(grade(r) in ("увага", "критично") for r in rows)
+    weak = sum(grade(r) in ("увага", "критично") for r in current if r["online"] and r["rx_seen"] and time.time()-r["rx_seen"]<=settings(CFG)["signal"]*3)
     percent = 100 * online / len(current) if current else 0
     counts = [("Усього ONU", total, "", "#62c7ff", "Зареєстровані пристрої"),
               ("Online", online, "online", "#4ade80", "Активні підключення"),
               ("Offline", offline, "offline", "#fb7185", "Потребують уваги"),
               ("Слабкий сигнал", weak, "weak", "#fbbf24", "Rx ≤ −24 дБм")]
-    body = '<div class="intro"><div><h1>Огляд мережі</h1><div class="muted">Стан абонентських пристроїв та оптичної мережі</div></div><span class="muted">Вебсторінка оновлюється кожні 60 с</span></div>'
+    body = '<div class="intro"><div><h1>'+("Абоненти та ONU" if section=="subscribers" else "Огляд мережі")+'</h1><div class="muted">Стан абонентських пристроїв та оптичної мережі</div></div><span class="muted">Вебсторінка оновлюється кожні 60 с</span></div>'
     body += "".join(f'<div class="box error">{e(k)}: {e(v)}</div>' for k, v in list(ERRORS.items()))
     body += '<div class="cards">' + "".join(
-        f'<a class="box {"selected" if show == key else ""}" style="--tone:{tone}" href="/?show={key}">{title}<b>{n}</b><span class="muted">{hint}</span></a>'
+        f'<a class="box {"selected" if show == key else ""}" style="--tone:{tone}" href="{base}?show={key}">{title}<b>{n}</b><span class="muted">{hint}</span></a>'
         for title, n, key, tone, hint in counts) + "</div>"
     body += (f'<div class="box"><div class="summary"><h3>Доступність ONU</h3><strong>{percent:.1f}% online</strong></div>'
              f'<div class="meter" role="img" aria-label="Online {percent:.1f}%"><span style="width:{percent:.2f}%;background:#4ade80"></span><span style="width:{100-percent if current else 0:.2f}%;background:#fb7185"></span></div>'
              f'<div class="legend"><span><i class="dot green"></i>Online: {online}</span><span><i class="dot red"></i>Offline: {offline}</span><span>Застарілі: {unknown} · OLT: {len(CFG["olts"])}</span></div></div>')
 
+    if section=="dashboard":
+        body += '<div class="split"><div class="box"><h3>OLT · останнє опитування</h3>'
+        for device in CFG["olts"]:
+            label=device["name"]; st=POLL_STATE.get("snmp",{}).get(label)
+            ready=st and st.get("ok") and time.time()-st.get("finished",0)<=max(180,settings(CFG)["status"]*3)
+            status=badge("Немає даних","w") if not st else badge("OK","ok") if ready else badge("Перевірити","w")
+            body += '<div class="device-row"><strong>'+e(label)+'</strong>'+status+'</div>'
+        if not CFG["olts"]: body += '<p class="muted">OLT не налаштовано</p>'
+        body += '</div><div class="box"><h3>MikroTik · кеш DHCP / ARP</h3>'
+        for device in routers():
+            label=device.get("name",device["host"]); st=POLL_STATE.get("nas",{}).get(label)
+            with CACHE_LOCK: count=sum(len(v) for (n,k),v in NAS_CACHE.items() if n==label and k in ("dhcp","arp"))
+            status=badge("Немає даних","w") if not st else badge("OK","ok") if st.get("ok") and time.time()-st.get("finished",0)<=180 else badge("Перевірити","w")
+            body += '<div class="device-row"><strong>'+e(label)+'<small>'+str(count)+' записів кешу</small></strong>'+status+'</div>'
+        if not routers(): body += '<p class="muted">MikroTik не налаштовано</p>'
+        body += '</div></div>'
+
     def select(name, label, values, current):
         opts = "".join(f'<option {"selected" if v == current else ""}>{e(v)}</option>' for v in values)
         return f'<select name={name}><option value="">{label}</option>{opts}</select>'
 
-    body += (f'<div class=box><form>{select("olt", "Усі OLT", sorted({r["olt"] for r in rows}), olt)}'
+    body += (f'<div class=box><form action="{base}">{select("olt", "Усі OLT", sorted({r["olt"] for r in rows}), olt)}'
              f'{select("port", "Усі порти", sorted({r["name"].split(":")[0] for r in rows}), port)}'
              f'<input type=hidden name=show value="{e(show)}"><input name=q value="{e(q)}" placeholder="IP, MAC, абонент"><button>Знайти</button>'
-             '<a href="/" style="align-self:center">Скинути</a></form></div>'
+             f'<a href="{base}" style="align-self:center">Скинути</a></form></div>'
              '<div class="box scroll"><div class="tablehead"><strong>Абонентські пристрої</strong><span class="muted">ONU / EPON</span></div><table><tr><th>Абонент / ONU<th>OLT<th>Стан<th>Rx ONU / OLT, дБм<th>IP / NAS (останній відомий)<th>ONU MAC<th>Client MAC (останній відомий)<th>VLAN (останній відомий)<th>Distance, m<th>Last Active (UTC)</tr>')
     displayed = 0
     bi, _ = billing.load()
@@ -365,7 +408,8 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
         if ((olt and r["olt"] != olt) or (port and r["name"].split(":")[0] != port)
                 or (show == "online" and (not r["online"] or time.time()-r["seen"]>max(180,settings(CFG)["status"]*3)))
                 or (show == "offline" and (r["online"] or time.time()-r["seen"]>max(180,settings(CFG)["status"]*3)))
-                or (show == "weak" and grade(r) not in ("увага", "критично"))
+                or (show == "weak" and (grade(r) not in ("увага", "критично") or not r["online"] or not r["rx_seen"] or time.time()-r["rx_seen"]>settings(CFG)["signal"]*3 or time.time()-r["seen"]>max(180,settings(CFG)["status"]*3)))
+                or (show == "matched" and not customer) or (show == "unmatched" and customer)
                 or q.lower() not in f'{r["name"]} {r["mac"]} {r["ips"]} {r["client_macs"]} {r["vlans"]} {json.dumps(customer or {},ensure_ascii=False)}'.lower()):
             continue
         displayed += 1
@@ -382,8 +426,27 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
     if not displayed or (pn-1)*page_size>=displayed:
         body += '<tr><td colspan="10" class="empty">Немає ONU за вибраними фільтрами</td></tr>'
     links=' '.join(f'<a class="range" href="?{e(urllib.parse.urlencode(dict(q=q,olt=olt,port=port,show=show,pn=n)))}">{label}</a>' for n,label in [(pn-1,'← Назад'),(pn+1,'Далі →')] if 1<=n<=(displayed+page_size-1)//page_size)
-    return page(body+f'</table><div class=foot>Сторінка {pn} · знайдено {displayed} із {total} ONU · {links}</div></div>')
+    return page(body+f'</table><div class=foot>Сторінка {pn} · знайдено {displayed} із {total} ONU · {links}</div></div>', section=section)
 
+
+@app.get("/subscribers", response_class=HTMLResponse)
+def subscribers(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1):
+    return index(q,olt,port,show,pn,"subscribers")
+
+@app.get("/billing", response_class=HTMLResponse)
+def billing_page():
+    bi, billing_status=billing.load()
+    now=time.time(); p=settings(CFG)
+    cutoff=now-max(600,p['fdb']*3,p['dhcp']*3,p['arp']*3)
+    with closing(db()) as c:
+        rows=c.execute("SELECT olt,online,seen,clients FROM onu").fetchall()
+    active={o["name"] for o in CFG["olts"]}
+    rows=[r for r in rows if r["olt"] in active]
+    matched=sum(bool(billing.match(json.loads(r['clients'] or '[]'),bi,cutoff)[0]) for r in rows if r['online'] and now-r['seen']<=max(180,p['status']*3))
+    body='<div class="intro"><div><h1>Білінг</h1><p class="muted">'+html.escape(billing_status)+'</p></div>'+badge("READ ONLY","ok")+'</div>'
+    body+='<div class="cards"><div class="box">Усього ONU<b>'+str(len(rows))+'</b></div><a class="box" style="--tone:#4ade80" href="/subscribers?show=matched">Зіставлено<b>'+str(matched)+'</b></a><a class="box" style="--tone:#fbbf24" href="/subscribers?show=unmatched">Без підтвердження<b>'+str(len(rows)-matched)+'</b></a></div>'
+    body+='<div class="box"><h3>Джерело даних</h3><p>Імпорт CSV з білінгу: <code>data/subscribers.csv</code>. Пряма база даних ще не підключена.</p><p class="muted">IP, DHCP та тарифи змінюються виключно в білінгу. Система не прив’язує абонента, якщо збіг неоднозначний або застарілий.</p><a href="/subscribers">Відкрити абонентів →</a></div>'
+    return page(body,False,"billing")
 
 @app.get("/onu", response_class=HTMLResponse)
 def onu(olt: str, name: str, days: int = 7):
@@ -395,6 +458,7 @@ def onu(olt: str, name: str, days: int = 7):
     with closing(db()) as c:
         r = c.execute("SELECT * FROM onu WHERE olt=? AND name=?", (olt, name)).fetchone()
         data = c.execute("SELECT ts, rx FROM history WHERE olt=? AND name=? AND ts>=? AND rx IS NOT NULL ORDER BY ts", (olt, name, now-days*86400)).fetchall()
+        olt_data=c.execute("SELECT ts,rx FROM olt_rx_history WHERE olt=? AND name=? AND ts>=? ORDER BY ts",(olt,name,now-days*86400)).fetchall()
     if r is None:
         return Response(status_code=404)
     e = html.escape
@@ -410,7 +474,7 @@ def onu(olt: str, name: str, days: int = 7):
     tone = {"норма":"#4ade80","увага":"#fbbf24","критично":"#fb7185","зависокий":"#fbbf24"}.get(level(signal), "#91a3bc") if signal is not None else "#91a3bc"
     def tile(label, value, hint, color="#e7eef9"):
         return f'<div class="box onu-tile"><span class="muted">{e(label)}</span><strong style="color:{color}">{val(value)}</strong><span class="muted">{e(hint)}</span></div>'
-    body = f'<div class="onu-detail"><p><a href="/">← Усі ONU</a></p><div class="intro"><div><span class="muted">{e(olt)} / {e(name.split(":")[0])}</span><h1>{e(name)}</h1><span class="muted">Останнє опитування: {stamp(r["seen"])}</span></div><div>{state} <a class="range" href="?{e(urllib.parse.urlencode({"olt":olt,"name":name,"days":days}))}">Оновити</a></div></div>'
+    body = f'<div class="onu-detail"><p><a href="/subscribers">← Усі ONU</a></p><div class="intro"><div><span class="muted">{e(olt)} / {e(name.split(":")[0])}</span><h1>{e(name)}</h1><span class="muted">Останнє опитування: {stamp(r["seen"])}</span></div><div>{state} <a class="range" href="?{e(urllib.parse.urlencode({"olt":olt,"name":name,"days":days}))}">Оновити</a></div></div>'
     bi, billing_status = billing.load()
     cutoff=now-max(600,settings(CFG)['fdb']*3,settings(CFG)['dhcp']*3,settings(CFG)['arp']*3)
     customer, matching = billing.match(json.loads(r['clients'] or '[]'),bi,cutoff)
@@ -427,17 +491,17 @@ def onu(olt: str, name: str, days: int = 7):
         body += '<form method="post" action="/onu/vlan-preview">'+field('olt','',olt,'hidden')+field('name','',name,'hidden')+field('mac','',r['mac'],'hidden')+field('vlan','Цільовий VLAN',3000,'number','min=1 max=4094 required')+'<button>Переглянути зміну VLAN</button></form>'
     else: body += '<p>ONU недоступна або дані застарілі.</p>'
     body += '</div>'
-    body += '<div class="chart"><div class="summary"><h3>Історія оптичного сигналу · Rx ONU</h3><div class="ranges">'
+    body += '<div class="chart"><div class="summary"><h3>Історія оптичного сигналу · ONU RX / OLT RX</h3><div class="ranges">'
     for d in (1,7,30,90):
         url = e(urllib.parse.urlencode({"olt":olt,"name":name,"days":d}))
         body += f'<a class="range {"active" if d==days else ""}" href="?{url}">{d} д</a>'
     body += '</div></div>'
-    if data:
-        values = [x["rx"] for x in data]
+    if data or olt_data:
+        values = [x["rx"] for x in [*data,*olt_data]]
         lo, hi = min(min(values)-1,-28), max(max(values)+1,-16)
         start = now-days*86400
         def xy(t,v): return (54+ (t-start)/(days*86400)*820, 18+(hi-v)/(hi-lo)*200)
-        body += f'<p class="muted">Min {min(values):.1f} · Avg {sum(values)/len(values):.1f} · Max {max(values):.1f} dBm · {len(values)} вимірювань</p><svg viewBox="0 0 900 250" role="img" aria-label="Графік Rx ONU">'
+        body += f'<p class="muted">Min {min(values):.1f} · Avg {sum(values)/len(values):.1f} · Max {max(values):.1f} dBm · {len(values)} вимірювань (обидві серії)</p><svg viewBox="0 0 900 250" role="img" aria-label="Графік ONU RX та OLT RX">'
         for i in range(6):
             v=hi-(hi-lo)*i/5; y=18+i*40
             body += f'<line x1="54" x2="874" y1="{y}" y2="{y}" stroke="#34465f" stroke-dasharray="4 4"/><text x="4" y="{y+4}" fill="#91a3bc" font-size="12">{v:.1f}</text>'
@@ -445,20 +509,21 @@ def onu(olt: str, name: str, days: int = 7):
             t=start+days*86400*i/4; x=54+820*i/4
             body += f'<text x="{x}" y="242" text-anchor="{"start" if i==0 else "end" if i==4 else "middle"}" fill="#91a3bc" font-size="12">{time.strftime("%d.%m %H:%M",time.gmtime(t))}</text>'
         # Do not draw a continuous line across polling gaps.
-        segments=[]; segment=[]
-        for a in data:
-            if segment and a["ts"]-segment[-1]["ts"]>max(600,settings(CFG)["history"]*3):
-                segments.append(segment); segment=[]
-            segment.append(a)
-        segments.append(segment)
-        for seg in segments:
-            coords=[xy(a["ts"],a["rx"]) for a in seg]
-            if len(coords)==1:
-                x,y=coords[0]; body+=f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="#4ade80"/>'
-            else:
-                p=' '.join(f'{x:.1f},{y:.1f}' for x,y in coords)
-                body+=f'<polyline points="{p}" stroke="#4ade80" stroke-width="2" fill="none" stroke-linejoin="round"/>'
-        body += '</svg><p class="muted">Час UTC · розриви означають відсутність вимірювань</p>'
+        for series,color in ((data,"#4ade80"),(olt_data,"#38bdf8")):
+            segments=[]; segment=[]
+            for a in series:
+                if segment and a["ts"]-segment[-1]["ts"]>max(600,settings(CFG)["history"]*3,settings(CFG)["optics"]*3):
+                    segments.append(segment); segment=[]
+                segment.append(a)
+            if segment: segments.append(segment)
+            for seg in segments:
+                coords=[xy(a["ts"],a["rx"]) for a in seg]
+                if len(coords)==1:
+                    x,y=coords[0]; body+=f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="{color}"/>'
+                else:
+                    points=' '.join(f'{x:.1f},{y:.1f}' for x,y in coords)
+                    body+=f'<polyline points="{points}" stroke="{color}" stroke-width="2" fill="none" stroke-linejoin="round"/>'
+        body += '</svg><div class="legend"><span><i class="dot green"></i>ONU RX</span><span><i class="dot" style="color:#38bdf8"></i>OLT RX</span></div><p class="muted">Час UTC · розриви означають відсутність вимірювань'+(' · Історія OLT RX ще не накопичена' if not olt_data else '')+'</p>'
     else:
         body += '<p class="muted">Немає вимірювань за цей період.</p>'
     body += '</div><div class="onu-info"><div class="box"><h3>Мережеві параметри · останні відомі</h3>'
@@ -473,7 +538,7 @@ def onu(olt: str, name: str, days: int = 7):
     for client in json.loads(r['clients'] or '[]'):
         body += '<tr>'+''.join('<td>'+val(v) for v in [client['ip'],client['mac'],client.get('vlan') or client.get('observed_vlan'),client['nas'],client['source']+(' / invalid' if not client['valid'] else ''),client['hostname'],client['rate'],client['last_seen'],client['age'],client['expires'],client['match'],stamp(client.get('source_seen')),stamp(client.get('fdb_seen'))])+'</tr>'
     body += '</table></div>'
-    return page(body+'</div>', refresh=False)
+    return page(body+'</div>', refresh=False, section='subscribers')
 
 @app.post('/onu/diagnostics')
 async def refresh_diagnostics(request: Request):
@@ -498,14 +563,14 @@ async def refresh_diagnostics(request: Request):
 
 @app.get('/diagnostics')
 def diagnostics_page():
-    body='<h2>Діагностика V5</h2><p>Тести лише читання. Результати не містять паролів або сирих відповідей.</p>'
+    body='<h2>Діагностика обладнання</h2><p>Тести лише читання. Результати не містять паролів або сирих відповідей.</p>'
     for o in CFG['olts']:
         body+='<div class="box"><h3>'+html.escape(o['name'])+'</h3><p>Telnet port: '+html.escape(str(o.get('port') or 23))+'</p>'
         for key,label in [('telnet','Test Telnet / Enable'),('fdb','Read MAC / VLAN'),('active','Read active ONU'),('info','Read ONU info'),('optics','Read optics'),('snmp','Test SNMP')]:
             body+='<form method="post" action="/diagnostics">'+field('olt','',o['name'],'hidden')+field('test','',key,'hidden')+'<button>'+label+'</button></form>'
         body+='</div>'
     body+='<div class="box"><h3>MikroTik</h3><form method="post" action="/diagnostics">'+field('test','','mikrotik','hidden')+'<button>Cached API / DHCP / ARP</button></form></div>'
-    return page(body,False)
+    return page(body,False,"diagnostics")
 
 @app.post('/diagnostics')
 async def diagnostics_run(request: Request):
@@ -536,10 +601,10 @@ async def diagnostics_run(request: Request):
 
 @app.get('/polling')
 def polling_page():
-    p=settings(CFG); body='<h2>Polling V5 · 5000 ONU</h2><p>Інтервали у секундах. Кількість workers застосовується після перезапуску контейнера.</p><div class="box"><form method="post" action="/polling">'
+    p=settings(CFG); body='<h2>Інтервали опитування</h2><p>Інтервали у секундах. Кількість workers застосовується після перезапуску контейнера.</p><div class="box"><form class="poll-grid" method="post" action="/polling">'
     for k,v in p.items(): body+='<label>'+html.escape(k)+' '+field(k,k,v,'number','min=1 max=86400 required')+'</label>'
     body+='<button>Зберегти</button></form></div><div class="box"><h3>Останні завершені цикли (Unix timestamp)</h3><pre>'+html.escape(json.dumps(POLL_STATE,indent=2))+'</pre></div>'
-    return page(body,False)
+    return page(body,False,"polling")
 
 @app.post('/polling')
 async def polling_save(request: Request):
@@ -567,34 +632,47 @@ def field(name, label, value="", kind="text", extra=""):
 
 @app.get("/olts", response_class=HTMLResponse)
 def olts(msg: str = "", edit: str = "", nas: str = ""):
+    return devices_page(msg,edit,nas,"mikrotik" if nas else "olts")
+
+@app.get("/mikrotiks", response_class=HTMLResponse)
+def mikrotiks(msg: str = "", nas: str = ""):
+    return devices_page(msg,"",nas,"mikrotik")
+
+def devices_page(msg,edit,nas,section):
     e = html.escape
-    body = '<div class="intro"><div><h1>Налаштування обладнання</h1><span class="muted">Керування джерелами моніторингу</span></div></div>'
+    body = '<div class="intro"><div><h1>'+("MikroTik NAS / BGP" if section=="mikrotik" else "OLT Management")+'</h1><span class="muted">Керування джерелами моніторингу</span></div></div>'
     body += f'<div class=box>{e(msg)}</div>' if msg else ""
-    body += '<div class="box scroll"><table><tr><th>Назва<th>Адреса<th><th></tr>'
-    for o in CFG["olts"]:
-        link = "/olts?" + urllib.parse.urlencode({"edit": o["name"]})
-        body += (f'<tr><td>{e(o["name"])}<td>{e(o["host"])}<td><a href="{e(link)}">Редагувати</a>'
-                 f'<td><form method=post action="/olts/delete">{field("name", "", o["name"], "hidden")}'
-                 '<label><input type=checkbox required> так</label><button>Видалити з панелі</button></form>')
-    o = next((x for x in CFG["olts"] if x["name"] == edit), {})
-    keep = "(порожньо = без змін)" if o else ""
-    need = "" if o else "required"
-    body += (f'</table></div><div class=box><h3>{"Редагувати " + e(edit) if o else "Додати OLT"}</h3>'
-             '<form method=post action="/olts/add">' + field("edit", "", o.get("name", ""), "hidden")
-             + field("name", "Назва", o.get("name", ""), extra="readonly" if o else "required")
-             + field("host", "IP-адреса", o.get("host", ""), extra="required")
-             + field("nas_names", "NAS (назви через кому, включно з BGP)", ",".join(o.get("nas_names",[])))
-             + field("community", f"SNMP community {keep}", kind="password", extra=need)
-             + field("user", "Telnet логін (для IP)", o.get("user", ""))
-             + field("password", f"Telnet пароль {keep}", kind="password")
-             + field("enable", f"Enable {keep}", kind="password")
-             + field("port", "Порт Telnet", o.get("port", 23), "number", "min=1 max=65535")
-             + '<button>Зберегти</button></form></div>')
-    body += '<div class="box"><h3>MikroTik NAS / BGP</h3><p class="muted">Пакетний збір DHCP та ARP · Read only</p>'
+    if section=="olts":
+        body += '<div class="box scroll"><table><tr><th>Назва<th>Адреса<th>Telnet<th>ONU (кеш)<th><th></tr>'
+        with closing(db()) as c:
+            counts={r["olt"]:r["n"] for r in c.execute("SELECT olt,COUNT(*) n FROM onu GROUP BY olt")}
+        for o in CFG["olts"]:
+            link = "/olts?" + urllib.parse.urlencode({"edit": o["name"]})
+            body += (f'<tr><td>{e(o["name"])}<td>{e(o["host"])}<td>{int(o.get("port") or 23)}<td>{counts.get(o["name"],0)}<td><a href="{e(link)}">Редагувати</a>'
+                     f'<td><form method=post action="/olts/delete">{field("name", "", o["name"], "hidden")}'
+                     '<label><input type=checkbox required> так</label><button>Видалити з панелі</button></form>')
+        o = next((x for x in CFG["olts"] if x["name"] == edit), {})
+        keep = "(порожньо = без змін)" if o else ""
+        need = "" if o else "required"
+        body += (f'</table></div><div class=box><h3>{"Редагувати " + e(edit) if o else "Додати OLT"}</h3>'
+                 '<form method=post action="/olts/add">' + field("edit", "", o.get("name", ""), "hidden")
+                 + field("name", "Назва", o.get("name", ""), extra="readonly" if o else "required")
+                 + field("host", "IP-адреса", o.get("host", ""), extra="required")
+                 + field("nas_names", "NAS (назви через кому, включно з BGP)", ",".join(o.get("nas_names",[])))
+                 + field("community", f"SNMP community {keep}", kind="password", extra=need)
+                 + field("user", "Telnet логін (для IP)", o.get("user", ""))
+                 + field("password", f"Telnet пароль {keep}", kind="password")
+                 + field("enable", f"Enable {keep}", kind="password")
+                 + field("port", "Порт Telnet", o.get("port", 23), "number", "min=1 max=65535")
+                 + '<button>Зберегти</button></form></div>')
+        return page(body,False,"olts")
+    body += '<div class="box scroll"><div class="tablehead"><strong>MikroTik NAS / BGP</strong><span class="muted">DHCP / ARP · Read only</span></div><table><tr><th>Назва<th>IP<th>API<th>Статус<th>'
     for router in routers():
         nas_name=router.get('name',router['host'])
-        body += '<p><strong>'+e(nas_name)+'</strong> · '+e(router['host'])+' · '+e(str(router.get('port',8728)))+' · <a href="/olts?nas='+urllib.parse.quote(nas_name,safe='')+'">Редагувати</a></p>'
-    body += '</div>'
+        st=POLL_STATE.get('nas',{}).get(nas_name)
+        state=badge('Немає даних','w') if not st else badge('OK','ok') if st.get('ok') and time.time()-st.get('finished',0)<=180 else badge('Перевірити','w')
+        body += '<tr><td><strong>'+e(nas_name)+'</strong><td>'+e(router['host'])+'<td>'+e(str(router.get('port',8728)))+'<td>'+state+'<td><a href="/mikrotiks?nas='+urllib.parse.quote(nas_name,safe='')+'">Редагувати</a>'
+    body += '</table></div>'
     m = next((r for r in routers() if r.get('name',r['host'])==nas),{})
     body += ('<div class=box><h3>MikroTik</h3><form method=post action="/mikrotik">'
              + field("edit", "", nas if m else "", "hidden")
@@ -606,7 +684,7 @@ def olts(msg: str = "", edit: str = "", nas: str = ""):
              + '<label><input type="checkbox" name="tls" value="yes" '+('checked' if m.get('tls') else '')+'> TLS (API-SSL)</label>'
              + '<label><input type="checkbox" name="ppp" value="yes" '+('checked' if m.get('ppp') else '')+'> PPP</label>' 
              + '<button>Зберегти NAS</button></form></div>')
-    return page(body, refresh=False)
+    return page(body, refresh=False, section=section)
 
 
 async def form_data(request):
@@ -624,6 +702,9 @@ async def form_data(request):
 def back(msg):
     return Response(status_code=303, headers={"Location": "/olts?" + urllib.parse.urlencode({"msg": msg})})
 
+
+def nas_back(msg):
+    return Response(status_code=303,headers={"Location":"/mikrotiks?"+urllib.parse.urlencode({"msg":msg})})
 
 def valid_port(value):
     return value.isdecimal() and 0 < int(value) < 65536
@@ -673,22 +754,22 @@ async def save_mikrotik(request: Request):
     items=list(routers())
     old=next((r for r in items if r.get('name',r['host'])==f.get('edit')),None)
     name=f.get('name','')
-    if f.get('edit') and not old: return back("NAS не знайдено")
-    if old and name!=f.get('edit'): return back("Назву NAS не можна змінити")
-    if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,64}',name): return back("Некоректна назва NAS")
-    if not old and any(r.get('name',r['host'])==name for r in items): return back("Така назва вже існує")
+    if f.get('edit') and not old: return nas_back("NAS не знайдено")
+    if old and name!=f.get('edit'): return nas_back("Назву NAS не можна змінити")
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,64}',name): return nas_back("Некоректна назва NAS")
+    if not old and any(r.get('name',r['host'])==name for r in items): return nas_back("Така назва вже існує")
     m=dict(old or {},name=name)
     m.update({k:f[k] for k in ("host","user","password") if f.get(k)})
     port=f.get("port") or "8728"
     if not all(m.get(k) for k in ("host","user","password")) or not valid_port(port) or not security.allowed_device(m["host"],CFG):
-        return back("MikroTik: перевірте IP, логін, пароль і порт")
+        return nas_back("MikroTik: перевірте IP, логін, пароль і порт")
     m.update(port=int(port),tls=f.get('tls')=='yes',ppp=f.get('ppp')=='yes')
     if old: items[items.index(old)]=m
     else: items.append(m)
     CFG["mikrotiks"]=items
     CFG.pop("mikrotik",None)
     save_config()
-    return back("NAS збережено; підключення перевіриться під час опитування")
+    return nas_back("NAS збережено; підключення перевіриться під час опитування")
 
 @app.post('/onu/vlan-preview')
 async def vlan_preview(request: Request):

@@ -1,6 +1,6 @@
-# Fiber NOC 6.0 — development preview
+# Fiber NOC 6.1 — redesigned interface preview
 
-**Статус:** тестова версія на базі V5.1. Деталі змін: [UPGRADE-V6.md](UPGRADE-V6.md).
+**Статус:** тестова версія на базі V5.1. Новий інтерфейс 6.1: бічне меню, окремі сторінки ONU, OLT, MikroTik та білінгу, графік двох напрямків ONU/OLT RX. Історія OLT RX накопичується після оновлення; додано окрему таблицю SQLite без зміни старої історії. Немає синтетичних показників у робочій панелі. Деталі змін: [UPGRADE-V6.md](UPGRADE-V6.md).
 
 Мульти-NAS, зіставлення абонентів через CSV, VLAN Dry Run. Пряма інтеграція БД та реальна зміна VLAN ще не активовані. Білінг керує IP/DHCP; MikroTik API лише для читання.
 
@@ -50,7 +50,7 @@ HTTP Basic і Telnet без шифрування; відкривайте чер�
 ## Тести
 
 ```
-python -m unittest test_v4 test_v5 -v
+python -m unittest test_v4 test_v5 test_v6 test_security test_ui_v61 -v
 ```
 
 Синтетичний тест виконує міграцію старої схеми, запис 5 000 ONU на 10 OLT, повторне оновлення без дублювання історії, MAC/VLAN/IP mapping, HTML списку і деталей, WAL. Зовнішній RouterOS API підмінено; тест не перевіряє пропускну здатність реальних пристроїв. Тести й scheduler.py включено в ZIP; Dockerfile копіює scheduler.py.
