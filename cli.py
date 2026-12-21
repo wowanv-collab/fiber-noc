@@ -1,18 +1,19 @@
-"""Read-only BDCOM P3310B CLI collectors (build 63244)."""
+"""Read-only BDCOM EPON collectors with firmware identity and bounded fallbacks."""
 import re
 import time
+from dataclasses import dataclass
 from contextlib import contextmanager
 from snmp import normalize_mac
 from bdcom_onu import parse_signal
 
-MAC = re.compile(r'^\s*(\d+)\s+([0-9a-f.:-]+)\s+(\S+)\s+(epon\d+/\d+:\d+)\s*$', re.I|re.M)
+MAC = re.compile(r'^[ \t]*(\d+)[ \t]+([0-9a-f.:-]+)[ \t]+(\S+)[ \t]+(epon\d+/\d+:\d+)[ \t]*$', re.I|re.M)
 ACTIVE = re.compile(r'^\s*(EPON\d+/\d+:\d+)\s+([\da-f.]+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d{4}\.\d\d\.\d\d\.\d\d:\d\d:\d\d)\s+(\d{4}\.\d\d\.\d\d\.\d\d:\d\d:\d\d)\s+(\S+)(?:[ \t]+|\s*\n\s*)(\d+\.\d\d:\d\d:\d\d)',re.I|re.M)
 INFO = re.compile(r'^\s*(EPON\d+/\d+:\d+)\s+(\S+)\s+(\S+)\s+([\da-f.]+)\s+(.*?)\s+(static|dynamic)\s+(\S+)\s+(\S+)\s*$',re.I|re.M)
 NUM = r'(-?\d+(?:\.\d+)?)'
 
 def parse_fdb(text):
     out={}
-    for vlan,mac,kind,onu in MAC.findall(text):
+    for vlan,mac,kind,onu in MAC.findall(clean(text)):
         mac=normalize_mac(mac)
         if mac and 1<=int(vlan)<=4094:
             entry={'mac':mac,'vlan':int(vlan),'type':kind}
@@ -82,6 +83,7 @@ def parse_info(text):
     return out
 
 def parse_optics(text):
+    text=clean(text)
     ports={}; rx={}
     for row in re.findall(r'^\s*(epon\d+/\d+)\s+'+r'\s+'.join([NUM]*4)+r'[ \t]*$',text,re.I|re.M):
         ports[row[0].upper()]=dict(zip(('temperature','voltage','current','tx'),map(float,row[1:])))
@@ -91,7 +93,7 @@ def parse_optics(text):
 
 # Wait for an actual CLI prompt, not a gap in network traffic.
 PROMPT = re.compile(r'(?:^|\n)[^\n\r ]+([#>])[ \t]*$')
-PAGER = re.compile(r'(?:--+\s*more\s*--+|press (?:any key|space)(?: to continue)?|<more>)[ \t]*$', re.I)
+PAGER = re.compile(r'(?:--+\s*more\s*--+|press (?:any key|space(?: bar)?)(?: to continue)?|<more>)[ \t]*$', re.I)
 PASSWORD = re.compile(r'password\s*:[ \t]*$', re.I)
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 
@@ -115,7 +117,7 @@ def debug_prompt(conn):
 
 def exchange(conn, command, timeout=120, allow_password=False, clock=time.monotonic, sleep=time.sleep):
     trace(conn, 'SEND', '[HIDDEN PASSWORD]' if allow_password else command)
-    conn.write_channel(command+'\n')
+    conn.write_channel(command+getattr(conn,'TELNET_RETURN','\r\n'))
     deadline=clock()+timeout
     buf=''; pages=0
     while clock()<deadline:
@@ -124,6 +126,7 @@ def exchange(conn, command, timeout=120, allow_password=False, clock=time.monoto
             if not allow_password:
                 trace(conn, 'RECV CHUNK', chunk)
             buf+=chunk
+            if len(buf)>8*1024*1024: raise RuntimeError('CLI output size limit exceeded')
             text=clean(buf)
             pager=PAGER.search(text)
             if pager:
@@ -263,13 +266,16 @@ def session(olt):
         complete_login(conn, olt['user'], olt['password'])
         logger('LOGIN', 'CLI prompt confirmed')
         enter_enable(conn, olt.get('enable'))
-        timing(conn,'terminal length 0',30)
+        # Session-only setting. Older builds may reject it; pagination is still handled.
+        init=exchange(conn,'terminal length 0',timeout=30)
+        if not privileged(init): raise PermissionError('CLI privilege lost')
         def run(cmd):
-            text=timing(conn,cmd)
-            if re.search(r'(?:^|\n)\s*%?\s*(?:invalid input|unknown command|unrecognized command|incomplete command|permission denied)',text,re.I):
-                raise ValueError('CLI command rejected')
+            if not allowed_show(cmd): raise ValueError('Command not in read-only allowlist')
+            text=exchange(conn,cmd,timeout=180)
             if not privileged(text):
                 raise TimeoutError('CLI output ended without privileged prompt')
+            if REJECTED.search(text):
+                raise CommandRejected('CLI command rejected')
             return text
         yield run
     except Exception as exc:
@@ -279,49 +285,169 @@ def session(olt):
         try: conn.disconnect()
         except Exception: pass
 
-COMMANDS=[('fdb','show mac address-table',parse_fdb),('active','show epon active-onu',parse_active),('info','show epon onu-information',parse_info),('optics','show epon optical-transceiver-diagnosis',parse_optics)]
+# All seven new builds and the original P3310B have explicit identities.
+# Command grammars are shared candidates until real output proves a difference.
+# Do not infer SNMP OIDs or configuration commands from the build number.
+@dataclass(frozen=True)
+class Profile:
+    model: str
+    version: str
+    build: int
+    @property
+    def label(self):
+        return f'{self.model} {self.version} / {self.build}'
+    def candidates(self, key):
+        return COMMAND_CANDIDATES[key]
+
+PROFILES = { (m,v,b): Profile(m,v,b) for m,v,b in (
+    ('P3310B','10.1.0B',63244),
+    ('P3310C','10.1.0E',37276), ('P3310C','10.1.0E',46085),
+    ('P3310D','10.1.0F',69083), ('P3310D','10.1.0F',74816),
+    ('P3608B','10.1.0F',72136), ('P3608B','10.1.0F',108072),
+    ('P3600-16E','10.1.0G',104155),
+)}
+EXPECTED = { '192.168.'+ip: PROFILES[m,v,b] for ip,m,v,b in (
+    ('20.12','P3608B','10.1.0F',72136), ('20.17','P3310D','10.1.0F',74816),
+    ('20.21','P3310D','10.1.0F',69083), ('20.30','P3608B','10.1.0F',72136),
+    ('20.34','P3310C','10.1.0E',46085), ('20.45','P3310C','10.1.0E',37276),
+    ('20.240','P3600-16E','10.1.0G',104155), ('20.242','P3600-16E','10.1.0G',104155),
+    ('21.25','P3608B','10.1.0F',108072), ('21.26','P3608B','10.1.0F',72136),
+    ('21.29','P3310C','10.1.0E',46085), ('21.41','P3310C','10.1.0E',46085),
+)}
+GENERIC = Profile('BDCOM','unknown',0)
+VERSION = re.compile(r'BDCOM(?:\(tm\))?\s+(P[\w-]+)\s+Software,\s*Version\s+([\w.]+)\s+Build\s+(\d+)',re.I)
+REJECTED = re.compile(r'(?:^|\n)[ \t]*%?[ \t]*(?:invalid (?:input|command|parameter)|unknown command|unrecognized command|incomplete command|ambiguous command|command not found|permission denied|error: (?:invalid|unknown|unrecognized))',re.I)
+class CommandRejected(ValueError): pass
+
+COMMAND_CANDIDATES = {
+    'fdb': ('show mac address-table','show mac address-table brief'),
+    'active': ('show epon active-onu',),
+    'info': ('show epon onu-information',),
+    'optics': ('show epon optical-transceiver-diagnosis',),
+}
+PARSERS = dict(fdb=parse_fdb,active=parse_active,info=parse_info,optics=parse_optics)
+IDENTITY_CACHE = {}
+COMMAND_CACHE = {}
+
+def allowed_show(cmd):
+    return (cmd in ('show version','show ver') or
+            any(cmd in candidates for candidates in COMMAND_CANDIDATES.values()) or
+            bool(re.fullmatch(r'show epon optical-transceiver-diagnosis interface epon\d+/\d+',cmd)) or
+            bool(re.fullmatch(r'show epon interface epon\d+/\d+:\d+ onu ctc optical-transceiver-diagnosis',cmd)))
+
+def parse_version(text):
+    m=VERSION.search(clean(text))
+    if not m: return None
+    model,version,build=m.groups()
+    key=(model.upper(),version.upper(),int(build))
+    return PROFILES.get(key,Profile(*key))
+
+def device_key(olt):
+    return (olt['host'],int(olt.get('port') or 23))
+
+def profile_summary(olt):
+    expected=EXPECTED.get(olt.get('host'))
+    entry=IDENTITY_CACHE.get(device_key(olt))
+    actual=entry[1] if entry else None
+    if actual:
+        result=actual.label
+        if (actual.model,actual.version,actual.build) not in PROFILES:
+            result+=' · generic / unverified build'
+        if expected and actual!=expected: result+=' · expected '+expected.label
+        if time.monotonic()-entry[0]>86400: result+=' · stale identity'
+        return result
+    return (expected.label+' · expected, not verified' if expected else 'Auto-detect / not verified')
+
+def detect_profile(olt,run,force=False):
+    key=device_key(olt); prev=IDENTITY_CACHE.get(key)
+    if not force and prev and time.monotonic()-prev[0] < (86400 if prev[1] else 900):
+        return prev[1] or GENERIC
+    actual=None
+    for cmd in ('show version','show ver'):
+        try: actual=parse_version(run(cmd))
+        except CommandRejected: continue
+        if actual: break
+    IDENTITY_CACHE[key]=(time.monotonic(),actual)
+    if not prev or prev[1]!=actual:
+        for cmd_key in list(COMMAND_CACHE):
+            if cmd_key[:2]==key: COMMAND_CACHE.pop(cmd_key,None)
+    return actual or GENERIC
 
 def stats(key, raw, parsed):
     count=sum(map(len,parsed.values())) if key=='fdb' else sum(map(len,parsed)) if key=='optics' else len(parsed)
     return f'{len(raw)} chars / {len(raw.splitlines())} lines / {count} parsed rows'
 
-def diagnose(olt, key):
-    with session(olt) as run:
-        if key=='telnet': return 'Login and enable OK; privileged prompt confirmed'
-        cmd, parser=next((c,p) for k,c,p in COMMANDS if k==key)
-        raw=run(cmd); parsed=parser(raw)
-        return stats(key,raw,parsed)
+def parsed_rows(key,parsed):
+    return any(parsed) if key=='optics' else bool(parsed)
 
-def collect(olt, keys=None):
-    data={}; errors={}
-    commands=[item for item in COMMANDS if keys is None or item[0] in keys]
-    # Reconnect on the next command if a channel fails. Keep good results.
+def read_table(olt,run,profile,key,ports=()):
+    # Prefer last successful syntax for this endpoint/profile. Never retry a transport
+    # failure as an alternate command, and never return an incomplete per-port walk.
+    cache_key=(*device_key(olt),profile,key)
+    candidates=list(profile.candidates(key))
+    preferred=COMMAND_CACHE.get(cache_key)
+    if preferred in candidates:
+        candidates.remove(preferred); candidates.insert(0,preferred)
+    raw=''; parsed=None
+    for cmd in candidates:
+        try: raw=run(cmd)
+        except CommandRejected: continue
+        parsed=PARSERS[key](raw)
+        if parsed_rows(key,parsed):
+            COMMAND_CACHE[cache_key]=cmd
+            return raw,parsed
+    if key=='optics':
+        # Try per-PON optics only for observed PON interfaces, not every ONU.
+        observed=sorted({p.lower() for p in ports if re.fullmatch(r'EPON\d+/\d+',p,re.I)})
+        if 0<len(observed)<=16:
+            all_raw=[]; all_ports={}; all_rx={}
+            for port in observed:
+                chunk=run('show epon optical-transceiver-diagnosis interface '+port)
+                p,r=parse_optics(chunk)
+                if not p and not r: raise ValueError('no parsed optics rows for '+port)
+                all_raw.append(chunk); all_ports.update(p); all_rx.update(r)
+            return '\n'.join(all_raw),(all_ports,all_rx)
+    raise ValueError(f'no parsed rows ({len(raw)} chars, {len(raw.splitlines())} lines); check firmware / CLI output')
+
+def diagnose(olt,key):
+    with session(olt) as run:
+        profile=detect_profile(olt,run,force=key=='version')
+        if key in ('telnet','version'):
+            return 'Login and enable OK; '+profile_summary(olt)
+        raw,parsed=read_table(olt,run,profile,key)
+        return profile_summary(olt)+'; '+stats(key,raw,parsed)
+
+def collect(olt,keys=None,ports=()):
+    data={}; errors={}; observed=set(ports)
+    commands=[k for k in PARSERS if keys is None or k in keys]
     from contextlib import ExitStack
     with ExitStack() as stack:
-        run=None
-        for key,cmd,parser in commands:
-            for attempt in range(1):
-                try:
-                    if run is None: run=stack.enter_context(session(olt))
-                    raw=run(cmd); parsed=parser(raw)
-                    if not parsed or (key=='optics' and not any(parsed)):
-                        raise ValueError(f'no parsed rows ({len(raw)} chars, {len(raw.splitlines())} lines); inspect CLI output')
-                    print(olt.get('name','OLT'), 'CLI', key, stats(key,raw,parsed), flush=True)
-                    data[key]=parsed; errors.pop(key,None); break
-                except Exception as exc:
-                    # Do not log raw authentication traffic or credentials.
-                    errors[key]=str(exc)[:160] if isinstance(exc,(ValueError,PermissionError,TimeoutError)) else type(exc).__name__
-                    stack.close(); run=None
-                    if isinstance(exc, PermissionError):
-                        for remaining, _, _ in commands:
-                            if remaining not in data:
-                                errors[remaining] = errors[key]
-                        return data, errors
+        run=None; profile=None
+        for key in commands:
+            try:
+                if run is None:
+                    run=stack.enter_context(session(olt))
+                    profile=detect_profile(olt,run)
+                raw,parsed=read_table(olt,run,profile,key,observed)
+                if key in ('active','info'): observed.update(n.split(':')[0] for n in parsed)
+                print(olt.get('name','OLT'), 'CLI', key, stats(key,raw,parsed),flush=True)
+                data[key]=parsed
+            except Exception as exc:
+                errors[key]=str(exc)[:160] if isinstance(exc,(ValueError,PermissionError,TimeoutError)) else type(exc).__name__
+                # Parse/unsupported-command failures don't require a new connection.
+                # Other failures can leave the stream unsynchronized.
+                if profile is None or not isinstance(exc,ValueError):
+                    stack.close(); run=None; profile=None
+                if isinstance(exc,PermissionError):
+                    for remaining in commands:
+                        if remaining not in data: errors[remaining]=errors[key]
+                    break
     return data,errors
 
 def detail(olt,name):
     if not re.fullmatch(r'EPON\d+/\d+:\d+',name): raise ValueError('invalid ONU')
     with session(olt) as run:
+        detect_profile(olt,run)
         raw=run('show epon interface '+name.lower()+' onu ctc optical-transceiver-diagnosis')
     result=parse_signal(raw)
     if not result: raise ValueError('no optical diagnostics returned')
