@@ -1,0 +1,40 @@
+import unittest, json, time
+from unittest.mock import patch
+import network_map as m
+import billing
+
+class MapTests(unittest.TestCase):
+    def setUp(self):
+        self.now=1700000000
+        self.cfg={'billing':{'mode':'abills','host':'192.168.100.6','database':'abills'}}
+        self.settings=dict(fdb=300,dhcp=60,arp=60,status=60)
+        self.index=billing.ABillsIndex([dict(id=12,mac='AA:BB:CC:DD:EE:01',ip='192.168.1.2',city='Тернопіль')])
+        self.row=dict(olt='OLT',name='EPON0/1:1',mac='020000000001',online=1,seen=self.now,clients=json.dumps([dict(valid=True,ip='192.168.1.2',mac='aabbccddee01',match='MAC+VLAN',source_seen=self.now,fdb_seen=self.now)]))
+        self.key=('OLT','EPON0/1:1')
+    def run_map(self,row=None,links=None,index=None):
+        return m.associations([row or self.row],links or {},index if index is not None else self.index,self.cfg,self.settings,self.now)
+    def test_online_and_offline_identity(self):
+        a,u=self.run_map()
+        self.assertEqual(a[self.key]['city'],'тернопіль')
+        self.assertEqual(len(u),1)
+        history=dict(zip(('olt','name','mac','uid','city','seen','scope'),u[0]))
+        links={self.key:history}
+        a,_=self.run_map(dict(self.row,online=0),links)
+        self.assertTrue(a[self.key]['historical'])
+        self.assertEqual(m.aggregate(a)['тернопіль']['offline'],1)
+        a,_=self.run_map(dict(self.row,seen=self.now-1000),links)
+        self.assertEqual(a[self.key]['state'],'unknown')
+        for row in (dict(self.row,online=0,mac='020000000002'),dict(self.row,clients='[]')):
+            self.assertEqual(self.run_map(row,links)[0][self.key]['city'],'')
+        self.assertEqual(self.run_map(dict(self.row,online=0),links,billing.ABillsIndex([]))[0][self.key]['city'],'')
+        self.assertEqual(self.run_map(dict(self.row,online=0),links,billing.ABillsIndex([],available=False))[0][self.key]['city'],'тернопіль')
+        expired=dict(history,seen=self.now-m.LIFETIME-1)
+        self.assertEqual(self.run_map(dict(self.row,online=0),{self.key:expired})[0][self.key]['city'],'')
+    def test_coordinates_and_tiles(self):
+        for p in ((float('nan'),0),(0,float('inf')),(90,0),(0,181)):
+            with self.assertRaises(ValueError): m.coordinates(*p)
+        for lat,lon,z in ((49.55,25.59,12),(85,180,18),(-85,-180,3)):
+            _,_,_,_,_,tiles=m.viewport([],lat,lon,z)
+            self.assertLessEqual(len(tiles),16)
+            self.assertTrue(all(0<=x<2**z and 0<=y<2**z for z,x,y,_,_ in tiles))
+            self.assertAlmostEqual(m.unproject(*m.project(lat,lon,z),z)[0],lat,places=4)
