@@ -200,3 +200,19 @@ class UI61(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.text.count('aria-label="RX TX traffic"'),2)
         self.assertIn('RX peak 1.00 Gbps',result.text);self.assertIn('RX peak 2.00 Gbps',result.text)
         self.assertIn('charts=',result.text)
+    async def test_abills_config_admin_only(self):
+        auth=('admin','test');headers={'Origin':'http://test'}
+        page=await self.client.get('/billing',auth=auth)
+        token=re.search(r'name="csrf" value="([a-f0-9]+)"',page.text)[1]
+        data=dict(csrf=token,mode='abills',host='192.168.100.6',port='3306',database='abills',user='fiber_noc',password='db_secret_123',interval='300',nas_map='3=CORE1')
+        denied=await self.client.post('/billing/config',auth=('view','test'),data=data,headers=headers)
+        self.assertEqual(denied.status_code,403)
+        good=await self.client.post('/billing/config',auth=auth,data=data,headers=headers)
+        self.assertEqual(good.status_code,303)
+        self.assertEqual(self.app.CFG['billing']['nas_map'],{'3':'CORE1'})
+        self.assertEqual(json.loads(Path('config.json').read_text())['billing']['host'],'192.168.100.6')
+        admin_page=await self.client.get('/billing',auth=auth)
+        self.assertNotIn('db_secret_123',admin_page.text)
+        view=await self.client.get('/billing',auth=('view','test'))
+        self.assertNotIn('action="/billing/config"',view.text)
+        self.assertEqual((await self.client.post('/billing/sync',auth=('view','test'),data={'csrf':token},headers=headers)).status_code,403)
