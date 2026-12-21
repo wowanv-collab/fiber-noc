@@ -94,6 +94,30 @@ class UI61(unittest.IsolatedAsyncioTestCase):
             r=await self.client.get('/subscribers',params=dict(params,street='інша'),auth=auth)
             self.assertNotIn('Test User',r.text)
 
+    async def test_satellite_mode_and_scoped_csp(self):
+        from billing import ABillsIndex
+        b=ABillsIndex([dict(id=42,city='Буринь',address_street='вул. Шевченка',mac='aabbccddee01',ip='192.168.1.3')])
+        now=int(time.time())
+        client=dict(valid=True,match='MAC+VLAN',mac='aabbccddee01',ip='192.168.1.3',source_seen=now,fdb_seen=now)
+        with self.app.closing(self.app.db()) as c,c:
+            c.execute('UPDATE onu SET clients=?',(json.dumps([client]),))
+            c.execute('INSERT INTO map_location VALUES(?,?,?)',('буринь',51.19,33.82))
+            c.execute('INSERT INTO map_street VALUES(?,?,?,?,?,?)',('буринь','шевченка',51.19,33.82,'confirmed',now))
+        with patch.object(self.app.billing,'load',return_value=(b,'ABillS test')):
+            for path in ('/network-map','/network-map/streets'):
+                r=await self.client.get(path,params={'city':'буринь','tiles':2},auth=('view','test'))
+                self.assertEqual(r.status_code,200)
+                self.assertIn('https://tiles.maps.eox.at/wmts/',r.text)
+                self.assertIn('CC BY 4.0',r.text)
+                self.assertIn('basemap=satellite',r.text)
+                self.assertIn('https://tiles.maps.eox.at',r.headers['content-security-policy'])
+                self.assertNotIn('tile.openstreetmap.org',r.headers['content-security-policy'])
+                r=await self.client.get(path,params={'city':'буринь','tiles':0},auth=('view','test'))
+                self.assertNotIn('tiles.maps.eox.at/wmts/',r.text)
+                self.assertNotIn('tiles.maps.eox.at',r.headers['content-security-policy'])
+            r=await self.client.get('/subscribers?tiles=2',auth=('view','test'))
+            self.assertNotIn('tiles.maps.eox.at',r.headers['content-security-policy'])
+
     async def test_firmware_inventory_prefill(self):
         r=await self.client.get('/olts?add_host=192.168.20.240',auth=('admin','test'))
         self.assertEqual(r.status_code,200)
