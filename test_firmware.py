@@ -91,6 +91,26 @@ class FirmwareTests(unittest.TestCase):
     def test_no_fake_results(self):
         with self.assertRaises(ValueError):
             cli.read_table(dict(host='192.168.20.12'),lambda cmd:'OLT#',cli.GENERIC,'info')
+    def test_legacy_info_without_vendor_model(self):
+        raw=("Intf Name MAC Address Description Bind Type Status Distance(m)\nRTT(TQ)\n"
+             "EPON0/1:1 00e0.0fa7.0150 N/A static deregistered N/A\n N/A\n"
+             "E0/1:2 0025.5e1a.dbe6 N/A static auto_configured 52\n 2407\n"
+             "EPON 0/1:3 0200.0000.0003 Customer dynamic registered N/A N/A\nOLT#")
+        records=cli.parse_info(raw)
+        self.assertEqual(len(records),3)
+        self.assertFalse(records['EPON0/1:1']['online'])
+        self.assertTrue(records['EPON0/1:2']['online'])
+        self.assertEqual(records['EPON0/1:2']['distance'],52)
+        self.assertEqual(records['EPON0/1:2']['rtt'],2407)
+        self.assertIsNone(records['EPON0/1:3']['online'])
+    def test_fdb_short_interface(self):
+        self.assertIn('EPON0/1:1',cli.parse_fdb('145 0200.0000.0003 DYNAMIC E0/1:1'))
+    def test_snmp_error_redacts_community(self):
+        import snmp, subprocess
+        with patch('snmp.subprocess.run',return_value=type('R',(),{'returncode':1,'stderr':'Timeout: secret123'})()):
+            with self.assertRaisesRegex(snmp.SnmpError,'SNMP rx: Timeout: \[hidden\]'):
+                snmp.walk({'community':'secret123','host':'192.0.2.1'},'rx')
+        self.assertEqual(snmp.snmp_error(subprocess.TimeoutExpired(['-c','secret123'],45)),'SNMP command timed out')
     def test_original_p3310b(self):
         p=cli.parse_version('BDCOM(tm) P3310B Software, Version 10.1.0B Build 63244')
         self.assertEqual(p,cli.PROFILES['P3310B','10.1.0B',63244])
