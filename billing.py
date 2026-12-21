@@ -81,11 +81,13 @@ _db_error=''
 WAKE=threading.Event()
 
 class ABillsIndex:
-    def __init__(self, rows, nas_map=None):
+    def __init__(self, rows, nas_map=None, available=True):
+        self.available=available
         self.pairs=defaultdict(list)
         self.ips=defaultdict(list)
         self.macs=defaultdict(list)
         self.ids=set()
+        self.cities=defaultdict(set)
         self.nas_map=nas_map or {}
         for raw in rows:
             uid=str(raw.get('id') or '')
@@ -105,6 +107,7 @@ class ABillsIndex:
                      ip=ip,mac=mac,contract=val('contract'),address=address,city=city,
                      tariff='',balance='',status='DHCP disabled' if val('dhcp_disabled') in ('1','True') else 'DHCP запис')
             self.ids.add(uid)
+            self.cities[uid].add(' '.join(city.split()).casefold()[:120])
             if ip and mac: self.pairs[ip,mac].append(row)
             if ip: self.ips[ip].append(row)
             if mac: self.macs[mac].append(row)
@@ -191,10 +194,10 @@ def refresh_abills(b,fetch=query_abills):
 def abills_snapshot(b):
     key=db_signature(b)
     with _db_lock:
-        if key!=_db_key: return ABillsIndex([]),'ABillS · очікування першої синхронізації'
+        if key!=_db_key: return ABillsIndex([],available=False),'ABillS · очікування першої синхронізації'
         age=time.time()-_db_seen
         if _db_index is None or age>interval(b)*2:
-            return ABillsIndex([]),'ABillS · немає актуальних даних'+(' · '+_db_error if _db_error else '')
+            return ABillsIndex([],available=False),'ABillS · немає актуальних даних'+(' · '+_db_error if _db_error else '')
         status='ABillS · '+str(len(_db_index.ids))+' абонентів · '+time.strftime('%d.%m.%Y %H:%M UTC',time.gmtime(_db_seen))
         if _db_error: status+=' · остання синхронізація не вдалася ('+_db_error+'); останній кеш'
         return _db_index,status
