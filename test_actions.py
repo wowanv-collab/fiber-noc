@@ -1,0 +1,52 @@
+import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
+import cli
+
+NAME='EPON0/1:1'; MAC='020000000003'
+OLT=dict(host='192.168.20.12',allow_reboot=True,allow_vlan3000=True)
+ACTIVE='EPON0/1:1 0200.0000.0003 auto-configured ctc-oam-oper 100 100\nOLT#'
+CONFIG='hostname OLT\n!\ninterface EPON0/1\n switchport trunk vlan-allowed 71,3000\n switchport mode trunk\n!\n'
+class Actions(unittest.TestCase):
+    def test_trunk_guard(self):
+        self.assertTrue(cli.pon_allows_vlan3000(CONFIG,NAME))
+        self.assertFalse(cli.pon_allows_vlan3000(CONFIG.replace('71,3000','71'),NAME))
+        self.assertFalse(cli.pon_allows_vlan3000(CONFIG,'EPON0/2:1'))
+    def test_allowlist(self):
+        self.assertFalse(cli.allowed_action(OLT,('vlan3000',NAME,2),'epon onu port 2 ctc vlan mode tag 3000'))
+        self.assertFalse(cli.allowed_action(OLT,('reboot',NAME,0),'reload'))
+        self.assertFalse(cli.allowed_action({},('reboot',NAME,0),'epon reboot onu interface epon0/1:1'))
+        self.assertTrue(cli.allowed_action(OLT,('vlan3000',NAME,1),'epon onu port 1 ctc vlan mode tag 3000'))
+    def test_vlan_guard_and_verified_write(self):
+        for allowed in (False,True):
+            sent=[]
+            @contextmanager
+            def fake(olt,operation=None):
+                def run(cmd):
+                    sent.append(cmd)
+                    if cmd.startswith('show epon active-onu'): return ACTIVE
+                    if cmd=='show running-config': return CONFIG if allowed else CONFIG.replace('71,3000','71')
+                    if 'ctc vlan' in cmd and cmd.startswith('show'):
+                        return 'VLAN mode : tag\nDefault VLAN ID : '+('3000' if any(c.startswith('epon onu port') for c in sent) else '71')
+                    if cmd=='config': return 'OLT_config#'
+                    if cmd.startswith('interface '): return 'OLT_config_epon0/1:1#'
+                    return 'OLT#'
+                yield run
+            with patch('cli.session',fake),patch('cli.known_firmware'):
+                if allowed: self.assertIn('verified',cli.set_vlan3000(OLT,NAME,MAC,1))
+                else:
+                    with self.assertRaisesRegex(ValueError,'not explicitly allowed'): cli.set_vlan3000(OLT,NAME,MAC,1)
+            self.assertEqual(sum(c.startswith('epon onu port') for c in sent),int(allowed))
+    def test_reboot_checks_mac(self):
+        sent=[]
+        @contextmanager
+        def fake(olt,operation=None):
+            def run(cmd):
+                sent.append(cmd)
+                return ACTIVE if cmd.startswith('show') else 'OLT#'
+            yield run
+        with patch('cli.session',fake),patch('cli.known_firmware'):
+            with self.assertRaisesRegex(ValueError,'MAC mismatch'): cli.reboot_onu(OLT,NAME,'020000000099')
+            self.assertFalse(any(c.startswith('epon reboot') for c in sent))
+            self.assertIn('sent',cli.reboot_onu(OLT,NAME,MAC))
+if __name__=='__main__':unittest.main()
