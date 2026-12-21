@@ -5,13 +5,14 @@ import uvicorn
 import security
 import billing
 import ssl
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Query
+from typing import Annotated
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, Response, FileResponse
 from librouteros import connect
 
 from bdcom_onu import level
-from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED, reboot_onu, set_vlan3000, running_backup, vlan_command
+from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED, reboot_onu, read_reboot_state, reboot_confirmed, set_vlan3000, running_backup, vlan_command
 from mikrotik import record, match_clients, read_arp, api_error, read_interfaces, traffic_sample, traffic_ports, MAX_TRAFFIC_PORTS
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -54,6 +55,11 @@ TELNET_LIMIT = threading.BoundedSemaphore(2)
 SNMP_LIMIT = threading.BoundedSemaphore(3)
 NAS_LIMIT = threading.BoundedSemaphore(2)
 MANUAL_DUE = {}
+REBOOT_LOCK = threading.Lock()
+REBOOT_JOBS = {}
+REBOOT_POOL = ThreadPoolExecutor(max_workers=2)
+REBOOT_PENDING = {'queued','connecting','firmware','identity','sending','waiting','checking'}
+
 ALERTS = Queue(maxsize=200)
 
 
@@ -328,6 +334,9 @@ def fast_job(o):
 
 
 def cli_job(o):
+    # Give already queued manual operations a chance to acquire the same CLI lock.
+    with REBOOT_LOCK:
+        if any(j['olt']==o['name'] and j['stage'] in {'queued','connecting','firmware','identity','sending','checking'} for j in REBOOT_JOBS.values()): return True
     label=o['name']; p=settings(CFG); now=time.monotonic()
     signature=tuple(o.get(k) for k in ('host','port','user','password','enable'))
     if CLI_CONFIG.get(label)!=signature:
@@ -394,6 +403,7 @@ main{max-width:1800px;margin:auto;padding:24px}.intro{display:flex;justify-conte
 form{display:flex;gap:9px;flex-wrap:wrap;align-items:center}input,select,button{font:inherit;padding:9px 12px;border:1px solid #35455a;border-radius:6px;background:#0c1521;color:var(--fg);min-width:0}input::placeholder{color:var(--mut)}input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}input[name=q]{flex:1;min-width:150px}button{background:#246b9a;border-color:#3b83b7;color:#eaf7ff;font-weight:650;cursor:pointer}button:hover{background:#2c80b6}form[action='/olts/delete'] button{background:#492637;border-color:#754253;font-size:12px}
 table{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}td,th{padding:11px 12px;border-bottom:1px solid var(--line);text-align:left}th{color:#a7b7cb;font-size:10px;letter-spacing:.55px;text-transform:uppercase;background:#162333;font-weight:650}tr:last-child td{border-bottom:0}tr:hover td{background:#182b3b}td{font-size:12px}td:first-child a{font-weight:700;color:#c5eaff}td:last-child{font-size:12px;color:var(--mut)}.scroll{overflow-x:auto;padding:0}.scroll>h3,.scroll>p{margin:14px}.tablehead{padding:15px 17px;display:flex;justify-content:space-between;align-items:center;gap:10px}.t{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:5px;font-weight:650;font-size:11px;white-space:nowrap}.ok{background:#133d30;color:#86efac}.w{background:#47361c;color:#fcd34d}.c,.off{background:#44252e;color:#fda4af}.empty{padding:28px;text-align:center;color:var(--mut)}.error{border-left:3px solid #fb7185;color:#fecdd3}.foot{color:var(--mut);font-size:11px;text-align:center;padding:14px}.chart svg{display:block;margin-top:16px;max-height:350px}
 .onu-detail{max-width:1350px;margin:auto}.onu-tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}.onu-tile{margin:0;display:flex;flex-direction:column;gap:7px}.onu-tile strong{font-size:23px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.onu-tile:nth-child(4) strong{font-size:16px}.onu-info{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}.info-row{display:grid;grid-template-columns:minmax(95px,1fr) minmax(0,2fr);gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}.info-row:last-child{border:0}.info-row span{color:var(--mut)}.info-row strong{overflow-wrap:anywhere;font-size:13px;text-align:right}.ranges{display:flex;gap:5px;flex-wrap:wrap}.range{display:inline-block;padding:5px 10px;border:1px solid var(--line);border-radius:6px;color:var(--mut)}.range.active{color:var(--accent);border-color:#396b8b;background:#19364b}.customer-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:14px;margin-top:14px}.customer-card h1{font-size:25px}.customer-card{border-left:3px solid #38bdf8}.poll-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:13px;align-items:end}.poll-grid label{display:grid;gap:4px;color:var(--mut)}.poll-grid input{width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#a9bdd0}.diagnostic-actions{display:flex;flex-wrap:wrap;gap:8px}.diagnostic-actions form{display:inline-flex}
+.traffic-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,500px),1fr));gap:14px}.traffic-grid .chart{margin:0}.traffic-picker{max-height:230px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:7px;padding:10px 0}.traffic-picker label{display:flex;align-items:center;gap:6px;overflow-wrap:anywhere}.pagination{padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.pagination a{white-space:nowrap}.pagination .ranges{align-items:center}
 @media(max-width:1000px){.shell{grid-template-columns:180px minmax(0,1fr)}main{padding:16px}.sidebar{padding:14px 8px}.brand{font-size:19px}.cards b{font-size:27px}.onu-tile strong{font-size:19px}}
 @media(max-width:760px){.shell{grid-template-columns:1fr}.sidebar{position:relative;height:auto;border-right:0;border-bottom:1px solid var(--line);padding:8px 12px}.brand{padding:4px 0 10px}.sidebar nav{display:flex;overflow:auto;gap:5px}.nav-link{white-space:nowrap;padding:8px}.nav-label,.sidebar-bottom{display:none}.topbar{padding:10px 12px}.topbar .version{display:none}.cards,.onu-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.split,.onu-info{grid-template-columns:1fr}.intro{align-items:start;flex-direction:column}main{padding:13px}h1{font-size:24px}.cards b{font-size:28px}td,th{padding:10px}}
 
@@ -402,7 +412,7 @@ table{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numeri
 
 def page(body, refresh=True, section="dashboard"):
     body = security.add_csrf(body)
-    meta = '<meta http-equiv="refresh" content="60">' if refresh else ""
+    meta = '<meta http-equiv="refresh" content="'+str(60 if refresh is True else int(refresh))+'">' if refresh else ""
     identity=security.IDENTITY.get()
     role=identity[1] if identity else "admin"
     routes=[("dashboard","/","▦","Огляд"),("traffic","/traffic","↗","Трафік"),("subscribers","/subscribers","◉","Абоненти / ONU"),("billing","/billing","▣","Білінг")]
@@ -416,7 +426,7 @@ def page(body, refresh=True, section="dashboard"):
     logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.5</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.5<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.5 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.6</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.6<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.6 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def login_page(message="",status=200):
@@ -478,14 +488,32 @@ def traffic_history(label,host,iface,span,now):
     return rows,step
 
 @app.get('/traffic')
-def traffic_page(nas:str='',iface:str='',span:str='24h'):
+def traffic_page(nas:str='',iface:str='',span:str='24h',charts:Annotated[list[str] | None, Query()]=None):
     e=html.escape; now=int(time.time())
     span=span if span in TRAFFIC_RANGE else '24h'
     configured=[(m.get('name',m['host']),m['host'],port) for m in routers() for port in traffic_ports(m.get('traffic_ports'))]
-    selected=next((item for item in configured if item[0]==nas and item[2]==iface),next((item for item in configured if item[0]==nas),configured[0] if configured else None))
+    fallback=next((item for item in configured if item[0]==nas and item[2]==iface),next((item for item in configured if item[0]==nas),configured[0] if configured else None))
     body='<div class="intro"><div><h1>Трафік MikroTik</h1><p class="muted">RX / TX · вибрані інтерфейси · інтервал '+str(settings(CFG)['traffic'])+' с</p></div></div>'
     if not configured:
         return page(body+'<div class="box"><h3>Порти ще не вибрано</h3><p>Адміністратор може відкрити MikroTik → Редагувати → Моніторинг трафіку та вибрати порти.</p></div>',False,'traffic')
+    def chart_key(item): return json.dumps([item[0],item[2]],ensure_ascii=False,separators=(',',':'))
+    requested=set((charts or [])[:100]); chosen=[item for item in configured if chart_key(item) in requested]
+    too_many=len(chosen)>8
+    selected=chosen[:8] or [fallback]
+    keys=[chart_key(item) for item in selected]
+    body+='<div class="box"><div class="summary"><h3>Графіки · '+str(len(selected))+'</h3><span class="muted">До 8 графіків одночасно</span></div>'
+    if too_many: body+='<p class="amber">Вибрано понад 8 портів. Показано перші 8.</p>'
+    body+='<form method="get" action="/traffic" style="display:block"><input type="hidden" name="span" value="'+e(span)+'"><div class="traffic-picker">'
+    for item in configured:
+        key=chart_key(item)
+        body+='<label><input type="checkbox" name="charts" value="'+e(key)+'" '+('checked' if key in keys else '')+'>'+e(item[0]+' / '+item[2])+'</label>'
+    body+='</div><button>Показати вибрані графіки</button></form><div class="ranges" style="margin-top:12px">'
+    for key in TRAFFIC_RANGE:
+        url='/traffic?'+urllib.parse.urlencode(dict(charts=keys,span=key),doseq=True)
+        body+='<a class="range '+('active' if key==span else '')+'" href="'+e(url)+'">'+key+'</a>'
+    body+='</div></div><div class="traffic-grid">'
+    for item in selected: body+=traffic_chart(*item,span,now)
+    body+='</div>'
     body+='<div class="box scroll"><table><tr><th>MikroTik<th>Інтерфейс<th>Стан<th>RX<th>TX<th>Оновлено (UTC)</tr>'
     with CACHE_LOCK: latest=dict(TRAFFIC_LATEST)
     for label,host,port in configured:
@@ -495,13 +523,12 @@ def traffic_page(nas:str='',iface:str='',span:str='24h'):
         url='/traffic?'+urllib.parse.urlencode(dict(nas=label,iface=port,span=span))
         body+='<tr><td>'+e(label)+'<td><a href="'+e(url)+'">'+e(port)+'</a><td>'+status+'<td>'+traffic_rate(point.get('rx') if fresh else None)+'<td>'+traffic_rate(point.get('tx') if fresh else None)+'<td>'+ (time.strftime('%d.%m %H:%M:%S',time.gmtime(seen)) if seen else '—')+'</tr>'
     body+='</table></div>'
-    label,host,port=selected
+    return page(body,True,'traffic')
+
+def traffic_chart(label,host,port,span,now):
+    e=html.escape
     rows,step=traffic_history(label,host,port,span,now)
-    body+='<div class="chart"><div class="summary"><h3>'+e(label+' / '+port)+'</h3><div class="ranges">'
-    for key in TRAFFIC_RANGE:
-        url='/traffic?'+urllib.parse.urlencode(dict(nas=label,iface=port,span=key))
-        body+='<a class="range '+('active' if key==span else '')+'" href="'+e(url)+'">'+key+'</a>'
-    body+='</div></div>'
+    body='<div class="chart"><h3>'+e(label+' / '+port)+'</h3>'
     if rows:
         top=max(1,max(max(r['rx_peak'],r['tx_peak']) for r in rows))*1.10
         start=now-TRAFFIC_RANGE[span]
@@ -528,17 +555,17 @@ def traffic_page(nas:str='',iface:str='',span:str='24h'):
         body+='</svg><div class="legend"><span><i class="dot green"></i>RX · отримано роутером</span><span><i class="dot" style="color:#38bdf8"></i>TX · передано роутером</span></div><p class="muted">UTC · усереднення '+str(step)+' с · розриви означають відсутність даних</p>'
     else:body+='<p class="muted">Ще немає парних вимірювань. Перший запит формує базовий лічильник, наступний — швидкість.</p>'
     body+='</div>'
-    return page(body,True,'traffic')
+    return body
 
 def badge(text, css):
     return f'<span class="t {css}">{text}</span>'
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, view: str = "dashboard"):
+def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, view: str = "dashboard", page_size: int = 100):
     section = "subscribers" if view=="subscribers" else "dashboard"
     base = "/subscribers" if section=="subscribers" else "/"
-    pn=max(1,pn); page_size=100
+    pn=max(1,pn); page_size=page_size if page_size in (100,200,300,400,500) else 100
     with closing(db()) as c:
         rows = c.execute("SELECT olt,name,mac,online,rx,ips,seen,client_macs,vlans,distance,last_active,rx_seen,client_seen,clients,rx_olt FROM onu ORDER BY online, rx IS NULL, rx,olt,name").fetchall()
     rows = [r for r in rows if r["olt"] in {o["name"] for o in CFG["olts"]}]
@@ -558,7 +585,7 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
     body = '<div class="intro"><div><h1>'+("Абоненти та ONU" if section=="subscribers" else "Огляд мережі")+'</h1><div class="muted">Стан абонентських пристроїв та оптичної мережі</div></div><span class="muted">Вебсторінка оновлюється кожні 60 с</span></div>'
     body += "".join(f'<div class="box error">{e(k)}: {e(v)}</div>' for k, v in list(ERRORS.items()))
     body += '<div class="cards">' + "".join(
-        f'<a class="box {"selected" if show == key else ""}" style="--tone:{tone}" href="{base}?show={key}">{title}<b>{n}</b><span class="muted">{hint}</span></a>'
+        f'<a class="box {"selected" if show == key else ""}" style="--tone:{tone}" href="{base}?show={key}&amp;page_size={page_size}">{title}<b>{n}</b><span class="muted">{hint}</span></a>'
         for title, n, key, tone, hint in counts) + "</div>"
     body += (f'<div class="box"><div class="summary"><h3>Доступність ONU</h3><strong>{percent:.1f}% online</strong></div>'
              f'<div class="meter" role="img" aria-label="Online {percent:.1f}%"><span style="width:{percent:.2f}%;background:#4ade80"></span><span style="width:{100-percent if current else 0:.2f}%;background:#fb7185"></span></div>'
@@ -585,12 +612,13 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
         opts = "".join(f'<option {"selected" if v == current else ""}>{e(v)}</option>' for v in values)
         return f'<select name={name}><option value="">{label}</option>{opts}</select>'
 
+    size_options=''.join(f'<option value="{n}" {"selected" if page_size==n else ""}>{n}</option>' for n in (100,200,300,400,500))
     body += (f'<div class=box><form action="{base}">{select("olt", "Усі OLT", sorted({r["olt"] for r in rows}), olt)}'
              f'{select("port", "Усі порти", sorted({r["name"].split(":")[0] for r in rows}), port)}'
-             f'<input type=hidden name=show value="{e(show)}"><input name=q value="{e(q)}" placeholder="IP, MAC, абонент"><button>Знайти</button>'
+             f'<input type=hidden name=show value="{e(show)}"><input name=q value="{e(q)}" placeholder="IP, MAC, абонент"><label>ONU на сторінці <select name="page_size">{size_options}</select></label><button>Знайти</button>'
              f'<a href="{base}" style="align-self:center">Скинути</a></form></div>'
              '<div class="box scroll"><div class="tablehead"><strong>Абонентські пристрої</strong><span class="muted">ONU / EPON</span></div><table><tr><th>Абонент / ONU<th>OLT<th>Стан<th>Rx ONU / OLT, дБм<th>IP / NAS (останній відомий)<th>ONU MAC<th>Client MAC (останній відомий)<th>VLAN (останній відомий)<th>Distance, m<th>Last Active (UTC)</tr>')
-    displayed = 0
+    matches=[]
     bi, _ = billing.load()
     cutoff=int(time.time())-max(600,settings(CFG)['fdb']*3,settings(CFG)['dhcp']*3,settings(CFG)['arp']*3)
     for r in rows:
@@ -603,8 +631,9 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
                 or (show == "matched" and not customer) or (show == "unmatched" and customer)
                 or q.lower() not in f'{r["name"]} {r["mac"]} {r["ips"]} {r["client_macs"]} {r["vlans"]} {json.dumps(customer or {},ensure_ascii=False)}'.lower()):
             continue
-        displayed += 1
-        if not ( (pn-1)*page_size < displayed <= pn*page_size): continue
+        matches.append((r,customer))
+    displayed=len(matches); pages=max(1,(displayed+page_size-1)//page_size); pn=min(pn,pages)
+    for r,customer in matches[(pn-1)*page_size:pn*page_size]:
         state = badge("online", "ok") if r["online"] else badge("offline", "off")
         if time.time() - r["seen"] > max(180, settings(CFG)["status"]*3):
             state += " " + badge("stale", "w")
@@ -616,13 +645,20 @@ def index(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 
                  f'<td>{signal} / {r["rx_olt"] if r["rx_olt"] is not None else "—"}<td>{e(r["ips"] or "—")}' + (f'<br><span class="muted">{time.strftime("%Y-%m-%d %H:%M UTC",time.gmtime(r["client_seen"]))}</span>' if r['client_seen'] else '') + f'<td>{e(r["mac"])}<td>{e(r["client_macs"] or "—")}<td>{e(r["vlans"] or "—")}<td>{r["distance"] if r["distance"] is not None else "—"}<td>{time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r["last_active"])) if r["last_active"] else "—"}')
     if not displayed or (pn-1)*page_size>=displayed:
         body += '<tr><td colspan="10" class="empty">Немає ONU за вибраними фільтрами</td></tr>'
-    links=' '.join(f'<a class="range" href="?{e(urllib.parse.urlencode(dict(q=q,olt=olt,port=port,show=show,pn=n)))}">{label}</a>' for n,label in [(pn-1,'← Назад'),(pn+1,'Далі →')] if 1<=n<=(displayed+page_size-1)//page_size)
-    return page(body+f'</table><div class=foot>Сторінка {pn} · знайдено {displayed} із {total} ONU · {links}</div></div>', section=section)
+    def page_link(n,label):
+        return f'<a class="range" href="?{e(urllib.parse.urlencode(dict(q=q,olt=olt,port=port,show=show,pn=n,page_size=page_size)))}">{label}</a>'
+    numbers=sorted({1,pages,*range(max(1,pn-2),min(pages,pn+2)+1)})
+    links=(page_link(pn-1,'← Назад') if pn>1 else '')+' '.join(page_link(n,n) if n!=pn else f'<span class="range active">{n}</span>' for n in numbers)+(page_link(pn+1,'Далі →') if pn<pages else '')
+    summary=f'<div class="pagination"><span>Сторінка {pn} / {pages} · знайдено {displayed} із {total} ONU · показано {min(displayed,(pn-1)*page_size+1) if displayed else 0}–{min(displayed,pn*page_size)}</span><div class="ranges">{links}</div></div>'
+    # Same navigation above and below the table; no need to scroll 500 rows.
+    body=body.replace('<table><tr><th>Абонент / ONU',summary+'<table><tr><th>Абонент / ONU',1)
+    return page(body+'</table>'+summary+'</div>', section=section)
+
 
 
 @app.get("/subscribers", response_class=HTMLResponse)
-def subscribers(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1):
-    return index(q,olt,port,show,pn,"subscribers")
+def subscribers(q: str = "", olt: str = "", port: str = "", show: str = "", pn: int = 1, page_size: int = 100):
+    return index(q,olt,port,show,pn,"subscribers",page_size)
 
 @app.get("/billing", response_class=HTMLResponse)
 def billing_page():
@@ -680,9 +716,14 @@ def onu(olt: str, name: str, days: int = 7):
     identity=security.IDENTITY.get()
     if not identity or identity[1]=='admin':
         body += '<div class="box"><h3>Керування ONU</h3><p class="muted">Операції лише для адміністратора. IP/DHCP налаштовуються у білінгу.</p>'
+        with REBOOT_LOCK:
+            active_job=next((key for key,j in reversed(list(REBOOT_JOBS.items())) if j['olt']==olt and j['name']==name and (j['stage'] in REBOOT_PENDING or time.monotonic()-j.get('finished',0)<60)),None)
+        if active_job: body+='<p><a class="range" href="/onu/reboot-status?job='+active_job+'">Переглянути стан останнього reboot →</a></p>'
         if not stale and r['online']:
             fields=field('olt','',olt,'hidden')+field('name','',name,'hidden')+field('mac','',r['mac'],'hidden')
-            if target.get('allow_reboot'):
+            if active_job:
+                body+='<p class="muted">Повторне перезавантаження тимчасово заблоковано.</p>'
+            elif target.get('allow_reboot'):
                 body += '<form method="post" action="/onu/reboot">'+fields+'<label><input type="checkbox" name="confirm" value="yes" required> Клієнт тимчасово втратить зв’язок</label><button>Перезавантажити ONU</button></form>'
             else: body+='<p class="muted">Перезавантаження: увімкніть дозвіл у налаштуваннях цієї OLT.</p>'
             body += '<form method="post" action="/onu/vlan-preview">'+fields+field('vlan','Цільовий VLAN',3000,'number','readonly')+field('port','UNI порт',1,'number','readonly')+'<button>Підготувати VLAN 3000</button></form>'
@@ -1149,10 +1190,11 @@ async def run_onu_action(request,kind):
             current,row=action_target(f)
             if current is not target: raise ValueError('OLT configuration changed')
             if security.accounts(CFG).get(security.IDENTITY.get()[0],{}).get('role')!='admin': raise PermissionError('Admin required')
+            with REBOOT_LOCK:
+                if any(j['olt']==target['name'] and j['stage'] in REBOOT_PENDING for j in REBOOT_JOBS.values()): raise ValueError('Reboot у процесі; дочекайтеся завершення')
             key=(target['name'],'onu-write')
             if time.monotonic()<MANUAL_DUE.get(key,0): raise ValueError('Wait 60 seconds before another action')
             MANUAL_DUE[key]=time.monotonic()+60
-            if kind=='reboot': return reboot_onu(target,row['name'],row['mac'])
             return set_vlan3000(target,row['name'],row['mac'],int(f['port']))
     try:
         result=await run_in_threadpool(work)
@@ -1162,8 +1204,125 @@ async def run_onu_action(request,kind):
         result='Не підтверджено: '+(str(exc) if isinstance(exc,(ValueError,PermissionError)) else type(exc).__name__)+'. Перевірте стан вручну перед повтором.'
     return page('<div class="box"><h2>Результат</h2><p>'+html.escape(result)+'</p><a href="/onu?'+html.escape(urllib.parse.urlencode({'olt':target['name'],'name':r['name']}))+'">Назад до ONU</a></div>',False,'subscribers')
 
+REBOOT_TEXT = {
+    'queued':'У черзі · очікування вільного CLI OLT',
+    'connecting':'Підключення до OLT',
+    'firmware':'Перевірка прошивки OLT',
+    'identity':'Перевірка MAC та активності ONU',
+    'sending':'Надсилання команди reboot (до 15 с очікування відповіді)',
+    'waiting':'Очікування перереєстрації ONU',
+    'checking':'Перевірка нового Uptime / LastRegTime',
+    'verified':'Перереєстрацію ONU підтверджено',
+    'unconfirmed':'Результат не підтверджено. Перевірте ONU вручну, не повторюйте команду автоматично.',
+    'failed':'Не вдалося виконати попередню перевірку. Команду reboot не надіслано.'
+}
+
+def reboot_progress(job_id,stage,**fields):
+    with REBOOT_LOCK:
+        job=REBOOT_JOBS[job_id]
+        job.update(stage=stage,updated=int(time.time()),**fields)
+        if stage not in REBOOT_PENDING: job['finished']=time.monotonic()
+        label,name,user=job['olt'],job['name'],job['user']
+    security.LOG.info('ONU reboot user=%r olt=%r onu=%r stage=%s',user,label,name,stage)
+
+@contextmanager
+def reboot_cli(target):
+    # Never block the worker indefinitely waiting for the collector.
+    sem=TELNET_LIMIT; lock=device_lock(target,CLI_LOCKS)
+    if not sem.acquire(timeout=45): raise TimeoutError('CLI workers busy')
+    try:
+        if not lock.acquire(timeout=45): raise TimeoutError('OLT CLI busy')
+        try: yield
+        finally: lock.release()
+    finally: sem.release()
+
+def reboot_worker(job_id,target,f,user):
+    attempted=False
+    try:
+        with reboot_cli(target):
+            current,row=action_target(f)
+            if current is not target or not current.get('allow_reboot'): raise PermissionError('OLT configuration changed')
+            if security.accounts(CFG).get(user,{}).get('role')!='admin': raise PermissionError('Admin required')
+            def progress(stage):
+                nonlocal attempted
+                if stage=='sending': attempted=True
+                reboot_progress(job_id,stage)
+            result=reboot_onu(target,row['name'],row['mac'],progress)
+        reboot_progress(job_id,'waiting',ack=result['ack'])
+        # Bounded, read-only attempts. Release the OLT lock between attempts,
+        # no automatic resend or confirmation of an interactive prompt.
+        for delay in (15,40,80):
+            time.sleep(max(0,result['sent_at']+delay-time.monotonic()))
+            if time.monotonic()-result['sent_at']>180: break
+            if not any(o is target for o in CFG['olts']) or security.accounts(CFG).get(user,{}).get('role')!='admin': break
+            reboot_progress(job_id,'checking')
+            try:
+                with reboot_cli(target):
+                    if not any(o is target for o in CFG['olts']) or security.accounts(CFG).get(user,{}).get('role')!='admin': break
+                    fresh=read_reboot_state(target,f['name'],f['mac'])
+                if reboot_confirmed(result['previous'],fresh,time.monotonic()-result['sent_at']):
+                    reboot_progress(job_id,'verified',uptime=fresh.get('uptime'),registration=fresh.get('registration'))
+                    return
+            except Exception as exc:
+                security.LOG.info('ONU reboot verification %r %r: %s',target['name'],f['name'],type(exc).__name__)
+            reboot_progress(job_id,'waiting')
+        reboot_progress(job_id,'unconfirmed')
+    except Exception as exc:
+        security.LOG.warning('ONU reboot user=%r olt=%r onu=%r error=%s',user,target['name'],f['name'],type(exc).__name__)
+        reboot_progress(job_id,'unconfirmed' if attempted else 'failed',error=type(exc).__name__)
+
+@app.get('/onu/reboot-status')
+def reboot_status(job:str=''):
+    with REBOOT_LOCK: state=dict(REBOOT_JOBS.get(job,{}))
+    if not state: return Response('Операцію не знайдено. Після перезапуску панелі перевірте ONU вручну.',status_code=404)
+    e=html.escape; stage=state['stage']
+    text=REBOOT_TEXT[stage]
+    body='<div class="box"><h2>Перезавантаження ONU</h2><p>'+e(state['olt']+' / '+state['name'])+'</p><h3>'+e(text)+'</h3>'
+    if state.get('ack') is not None:
+        body+='<p class="muted">'+('CLI повернув prompt після команди.' if state['ack'] else 'CLI не повернув prompt за 15 с. Команду не повторюємо.')+'</p>'
+    if stage=='verified': body+='<p>Новий Uptime: <strong>'+e(str(state.get('uptime') or '—'))+'</strong> · LastRegTime: '+e(str(state.get('registration') or '—'))+'</p>'
+    if state.get('error'): body+='<p class="muted">'+e(state['error'])+'</p>'
+    body+='<p class="muted">Стан оновлено: '+time.strftime('%H:%M:%S UTC',time.gmtime(state['updated']))+'</p>'
+    if stage in REBOOT_PENDING: body+='<p>Ця сторінка оновлюється кожні 5 секунд. Повторно натискати reboot не потрібно.</p>'
+    body+='<a href="/onu?'+e(urllib.parse.urlencode(dict(olt=state['olt'],name=state['name'])))+'">Назад до ONU</a></div>'
+    return page(body,5 if stage in REBOOT_PENDING else False,'subscribers')
+
 @app.post('/onu/reboot')
-async def onu_reboot(request:Request): return await run_onu_action(request,'reboot')
+async def onu_reboot(request:Request):
+    f=await form_data(request)
+    if f is None: return Response(status_code=403)
+    if f.get('confirm')!='yes': return Response('Потрібне підтвердження',status_code=400)
+    try: target,r=action_target(f)
+    except ValueError as exc: return Response(str(exc),status_code=409)
+    if not target.get('allow_reboot'): return Response('Reboot не дозволено для цього OLT',status_code=403)
+    user=security.IDENTITY.get()[0]; now=time.monotonic()
+    def redirect(job_id):
+        return Response(status_code=303,headers={'Location':'/onu/reboot-status?job='+job_id})
+    with REBOOT_LOCK:
+        # A second click/reload cannot submit a second write; one active reboot
+        # per OLT, max two across devices. Keep completed jobs briefly.
+        for key,j in list(REBOOT_JOBS.items()):
+            if j['stage'] not in REBOOT_PENDING and now-j['finished']>3600: REBOOT_JOBS.pop(key)
+        for key,j in REBOOT_JOBS.items():
+            if j['olt']!=target['name']: continue
+            if j['stage'] in REBOOT_PENDING:
+                if j['name']==r['name']: return redirect(key)
+                return Response('На цьому OLT вже виконується reboot. Зачекайте завершення.',status_code=409)
+            if j['name']==r['name'] and now-j['finished']<60: return redirect(key)
+        if sum(j['stage'] in REBOOT_PENDING for j in REBOOT_JOBS.values())>=2:
+            return Response('Дві операції вже виконуються. Спробуйте після їх завершення.',status_code=429)
+        if len(REBOOT_JOBS)>=256:
+            for key,j in list(REBOOT_JOBS.items()):
+                if j['stage'] not in REBOOT_PENDING and now-j['finished']>=60:
+                    REBOOT_JOBS.pop(key)
+                    if len(REBOOT_JOBS)<256: break
+            if len(REBOOT_JOBS)>=256: return Response('Забагато недавніх операцій.',status_code=429)
+        job_id=secrets.token_hex(16)
+        REBOOT_JOBS[job_id]=dict(olt=target['name'],name=r['name'],user=user,stage='queued',updated=int(time.time()))
+    try: REBOOT_POOL.submit(reboot_worker,job_id,target,dict(f),user)
+    except Exception:
+        reboot_progress(job_id,'failed',error='Worker unavailable')
+    return redirect(job_id)
 
 @app.post('/onu/vlan-apply')
 async def onu_vlan_apply(request:Request): return await run_onu_action(request,'vlan3000')
