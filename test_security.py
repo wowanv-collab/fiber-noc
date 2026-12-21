@@ -29,7 +29,7 @@ class SecurityTests(unittest.IsolatedAsyncioTestCase):
         r=await self.client.get('/',auth=('admin','admin-test')); self.assertEqual(r.status_code,200); self.assertEqual(r.headers['x-frame-options'],'DENY'); self.assertEqual(r.headers['cache-control'],'no-store')
     async def test_roles(self):
         self.assertEqual((await self.client.get('/olts',auth=('view','view-test'))).status_code,403)
-        self.assertEqual((await self.client.get('/diagnostics',auth=('tech','tech-test'))).status_code,200)
+        self.assertEqual((await self.client.get('/diagnostics',auth=('tech','tech-test'))).status_code,403)
         self.assertEqual((await self.client.get('/diagnostics',auth=('view','view-test'))).status_code,403)
         self.assertEqual((await self.client.post('/polling',auth=('tech','tech-test'),data={'csrf':'x'})).status_code,403)
     async def test_csrf_origin(self):
