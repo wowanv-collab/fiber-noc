@@ -159,6 +159,10 @@ def query_abills(b):
     if b.get('tls'):
         import ssl
         opts['ssl']=ssl.create_default_context()
+    else:
+        # PyMySQL can prefer TLS even when no SSL arguments were supplied.
+        # Respect the explicit administrator setting; never silently downgrade TLS.
+        opts['ssl_disabled']=True
     conn=pymysql.connect(**opts)
     try:
         with conn.cursor() as cur:
