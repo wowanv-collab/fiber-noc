@@ -31,6 +31,37 @@ class UI61(unittest.IsolatedAsyncioTestCase):
         with self.app.closing(self.app.db()) as c:
             self.assertEqual(c.execute('SELECT COUNT(*) FROM olt_rx_history').fetchone()[0],1)
             self.assertEqual(c.execute('SELECT COUNT(*) FROM history').fetchone()[0],1)
+    async def test_map_roles_location_and_city_filter(self):
+        from billing import ABillsIndex
+        now=int(time.time())
+        b=ABillsIndex([dict(id=42,city='Тернопіль',name='Test User',mac='aabbccddee01',ip='192.168.1.3')])
+        client=dict(valid=True,match='MAC+VLAN',mac='aabbccddee01',ip='192.168.1.3',source_seen=now,fdb_seen=now)
+        with self.app.closing(self.app.db()) as c,c:
+            c.execute('UPDATE onu SET clients=?',(json.dumps([client]),))
+        auth=('admin','test')
+        with patch.object(self.app.billing,'load',return_value=(b,'ABillS test')):
+            self.app.refresh_map_links()
+            r=await self.client.get('/network-map',auth=auth)
+            self.assertEqual(r.status_code,200)
+            self.assertIn('Тернопіль',r.text)
+            self.assertNotIn('tile.openstreetmap.org',r.text)
+            token=re.search(r'name="csrf" value="([a-f0-9]+)"',r.text)[1]
+            data=dict(city='тернопіль',lat='49.55',lon='25.59',csrf=token)
+            self.assertEqual((await self.client.post('/network-map/location',auth=('view','test'),data=data,headers={'Origin':'http://test'})).status_code,403)
+            self.assertEqual((await self.client.post('/network-map/location',auth=auth,data=dict(data,csrf='bad'),headers={'Origin':'http://test'})).status_code,403)
+            self.assertEqual((await self.client.post('/network-map/location',auth=auth,data=data,headers={'Origin':'http://test'})).status_code,303)
+            r=await self.client.get('/network-map?tiles=1',auth=('view','test'))
+            self.assertEqual(r.status_code,200)
+            self.assertIn('https://tile.openstreetmap.org/',r.text)
+            self.assertIn('https://tile.openstreetmap.org',r.headers['content-security-policy'])
+            self.assertNotIn('action="/network-map/location"',r.text)
+            r=await self.client.get('/subscribers',params={'city':'тернопіль'},auth=auth)
+            self.assertIn('Test User',r.text)
+            with self.app.closing(self.app.db()) as c,c:
+                c.execute('UPDATE onu SET online=0')
+            r=await self.client.get('/subscribers',params={'city':'тернопіль','show':'offline'},auth=auth)
+            self.assertIn('EPON0/1:1',r.text)
+
     async def test_firmware_inventory_prefill(self):
         r=await self.client.get('/olts?add_host=192.168.20.240',auth=('admin','test'))
         self.assertEqual(r.status_code,200)
