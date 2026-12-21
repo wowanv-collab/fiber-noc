@@ -31,6 +31,16 @@ class UI61(unittest.IsolatedAsyncioTestCase):
         with self.app.closing(self.app.db()) as c:
             self.assertEqual(c.execute('SELECT COUNT(*) FROM olt_rx_history').fetchone()[0],1)
             self.assertEqual(c.execute('SELECT COUNT(*) FROM history').fetchone()[0],1)
+    async def test_firmware_inventory_prefill(self):
+        r=await self.client.get('/olts?add_host=192.168.20.240',auth=('admin','test'))
+        self.assertEqual(r.status_code,200)
+        self.assertIn('P3600-16E 10.1.0G / 104155',r.text)
+        self.assertIn('value="192.168.20.240"',r.text)
+        self.assertIn('value="OLT-20.240"',r.text)
+        self.assertIn('value="23"',r.text)
+        self.assertEqual(len(self.app.CFG['olts']),1)
+        bad=await self.client.get('/olts?add_host=8.8.8.8',auth=('admin','test'))
+        self.assertNotIn('value="8.8.8.8"',bad.text)
     async def test_viewer_permissions(self):
         self.assertEqual((await self.client.get('/mikrotiks',auth=('view','test'))).status_code,403)
         self.assertEqual((await self.client.get('/subscribers',auth=('view','test'))).status_code,200)
