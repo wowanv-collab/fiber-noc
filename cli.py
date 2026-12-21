@@ -263,7 +263,7 @@ def enter_enable(conn, secret=None):
     raise PermissionError('Enable: privileged prompt not detected after enable')
 
 @contextmanager
-def session(olt):
+def session(olt, operation=None):
     from netmiko import ConnectHandler
     # Trace after login, never record raw login writes or configured secrets.
     import threading
@@ -287,7 +287,8 @@ def session(olt):
         init=exchange(conn,'terminal length 0',timeout=30)
         if not privileged(init): raise PermissionError('CLI privilege lost')
         def run(cmd):
-            if not allowed_show(cmd): raise ValueError('Command not in read-only allowlist')
+            if not allowed_show(cmd) and not allowed_action(olt,operation,cmd):
+                raise ValueError('Command not in approved operation allowlist')
             text=exchange(conn,cmd,timeout=180)
             if not privileged(text):
                 raise TimeoutError('CLI output ended without privileged prompt')
@@ -347,10 +348,117 @@ IDENTITY_CACHE = {}
 COMMAND_CACHE = {}
 
 def allowed_show(cmd):
-    return (cmd in ('show version','show ver') or
+    return (cmd in ('show version','show ver','show running-config') or
+            bool(re.fullmatch(r'show epon (?:active-onu|onu-information) interface epon\d+/\d+',cmd)) or
+            bool(re.fullmatch(r'show epon interface epon\d+/\d+:\d+ onu port [1-8] ctc vlan',cmd)) or
             any(cmd in candidates for candidates in COMMAND_CANDIDATES.values()) or
             bool(re.fullmatch(r'show epon optical-transceiver-diagnosis interface epon\d+/\d+',cmd)) or
             bool(re.fullmatch(r'show epon interface epon\d+/\d+:\d+ onu ctc optical-transceiver-diagnosis',cmd)))
+
+def allowed_action(olt,operation,cmd):
+    if not operation: return False
+    kind,name,port=operation
+    if not re.fullmatch(r'EPON[0-9]+/[0-9]+:[0-9]+',name): return False
+    if kind=='reboot' and olt.get('allow_reboot') is True:
+        return cmd=='epon reboot onu interface '+name.lower()
+    if kind=='vlan3000' and olt.get('allow_vlan3000') is True and port==1:
+        return cmd in ('config','interface '+name.lower(),vlan_command(olt),'exit')
+    return False
+
+def verify_live_onu(run,name,mac):
+    if not re.fullmatch(r'EPON[0-9]+/[0-9]+:[0-9]+',name) or not normalize_mac(mac):
+        raise ValueError('invalid ONU identity')
+    port=name.split(':')[0]
+    try: raw=run('show epon active-onu interface '+port.lower())
+    except CommandRejected: raw=run('show epon active-onu')
+    current=parse_active(raw).get(name)
+    if not current or current['mac']!=normalize_mac(mac):
+        raise ValueError('live ONU MAC mismatch or ONU offline; no action sent')
+
+def known_firmware(olt,run):
+    profile=detect_profile(olt,run,force=True)
+    if (profile.model,profile.version,profile.build) not in PROFILES:
+        raise ValueError('unknown actual firmware; no action sent')
+    return profile
+
+def reboot_onu(olt,name,mac):
+    op=('reboot',name,0)
+    cmd='epon reboot onu interface '+name.lower()
+    if not allowed_action(olt,op,cmd): raise PermissionError('ONU reboot not enabled for this OLT')
+    with session(olt,operation=op) as run:
+        known_firmware(olt,run)
+        verify_live_onu(run,name,mac)
+        # No retries or automatic confirmation of unexpected prompts.
+        result=run(cmd)
+        if re.search(r'(?im)^\s*(?:error|fail(?:ed|ure)?|not supported|not found|no such)',result):
+            raise ValueError('OLT reported an error; check ONU state')
+        return 'Reboot command sent; verify ONU re-registration'
+
+def vlan_state(raw):
+    mode=re.search(r'(?im)^\s*VLAN mode\s*:\s*(\S+)',raw)
+    vid=re.search(r'(?im)^\s*Default VLAN ID\s*:\s*(\d+)',raw)
+    return ((mode[1].lower() if mode else None),int(vid[1]) if vid else None)
+
+def vlan_command(olt):
+    suffix='pvid 3000' if olt.get('vlan_tag_pvid') is True else '3000'
+    return 'epon onu port 1 ctc vlan mode tag '+suffix
+
+def pon_allows_vlan3000(raw,name):
+    pon=name.split(':')[0]
+    match=re.search(r'(?im)^interface[ \t]+(?:epon|e)[ \t]*'+re.escape(pon[4:])+r'[ \t]*$([\s\S]*?)(?=^interface[ \t]|^![ \t]*$|\Z)',clean(raw))
+    if not match: return False
+    block=match[1]
+    if not re.search(r'(?im)^\s*switchport mode trunk\s*$',block): return False
+    allowed=re.search(r'(?im)^\s*switchport trunk vlan-allowed[ \t]+([^\n]+)',block)
+    if not allowed: return False
+    for item in allowed[1].strip().split(','):
+        if item.strip()=='3000': return True
+        m=re.fullmatch(r'\s*(\d+)-(\d+)\s*',item)
+        if m and int(m[1])<=3000<=int(m[2]): return True
+    return False
+
+def set_vlan3000(olt,name,mac,port):
+    op=('vlan3000',name,port)
+    cmd=vlan_command(olt)
+    if not allowed_action(olt,op,cmd): raise PermissionError('VLAN 3000 not enabled for this OLT')
+    show=f'show epon interface {name.lower()} onu port {port} ctc vlan'
+    with session(olt,operation=op) as run:
+        known_firmware(olt,run)
+        verify_live_onu(run,name,mac)
+        if not pon_allows_vlan3000(run('show running-config'),name):
+            raise ValueError('VLAN 3000 not explicitly allowed on this PON trunk; no action sent')
+        before=vlan_state(run(show))
+        if before[0] not in ('tag','transparent') or (before[0]=='tag' and not (before[1] and 1<=before[1]<=4094)):
+            raise ValueError('unsupported or unreadable existing VLAN mode; no action sent')
+        if before==('tag',3000): return 'VLAN 3000 already configured; no change'
+        reply=run('config')
+        if not re.search(r'(?i)(?:_config|\(config\))[^\n]*#\s*$',reply):
+            raise ValueError('configuration prompt not verified; no change sent')
+        reply=run('interface '+name.lower())
+        # Refuse a generic config prompt: verify the selected UNI's parent ONU.
+        expected=name[4:]
+        if not re.search(r'(?i)(?:epon|e)'+re.escape(expected)+r'[^\n]*#\s*$',reply):
+            raise ValueError('ONU interface prompt not verified; no change sent')
+        result=run(cmd)
+        if re.search(r'(?im)^\s*(?:error|fail(?:ed|ure)?|not supported|not found|no such)',result):
+            raise ValueError('OLT reported an error; verify current VLAN')
+        run('exit'); run('exit')
+        after=vlan_state(run(show))
+        if after!=('tag',3000):
+            raise ValueError('VLAN command sent but read-back not verified; check manually, no retry')
+        return f'VLAN 3000 verified (previous mode={before[0]}, PVID={before[1]}); running config only'
+
+def running_backup(olt):
+    with session(olt) as run:
+        raw=run('show running-config')
+    # Strip command echo and final prompt, keep configuration exactly otherwise.
+    lines=clean(raw).splitlines()
+    if lines and re.search(r'show running-config\s*$',lines[0],re.I): lines.pop(0)
+    if lines and privileged(lines[-1]): lines.pop()
+    result='\n'.join(lines).strip()+'\n'
+    if len(result)<100 or not re.search(r'(?im)^\s*(?:interface |hostname |vlan |!|version )',result):
+        raise ValueError('running-config output not recognized; no backup saved')
+    return result
 
 def parse_version(text):
     m=VERSION.search(clean(text))
@@ -429,6 +537,9 @@ def read_table(olt,run,profile,key,ports=()):
 def diagnose(olt,key):
     with session(olt) as run:
         profile=detect_profile(olt,run,force=key=='version')
+        if key=='info-sample':
+            raw=run('show epon onu-information')
+            return '\n'.join(raw.splitlines()[:24])
         if key in ('telnet','version'):
             return 'Login and enable OK; '+profile_summary(olt)
         raw,parsed=read_table(olt,run,profile,key)
