@@ -45,11 +45,19 @@ class ABillsTest(unittest.TestCase):
         with patch.dict(sys.modules,{'pymysql':fake}):
             idx=billing.query_abills(cfg)
         self.assertEqual(len(idx.ids),1)
+        self.assertTrue(fake.connect.call_args.kwargs['ssl_disabled'])
         cur.execute.assert_called_once_with(billing.ABILLS_SQL)
         self.assertIn('INET_NTOA(h.ip)',billing.ABILLS_SQL)
         self.assertIn('JOIN users_pi AS p ON p.uid = h.uid',billing.ABILLS_SQL)
         self.assertNotIn('passport',billing.ABILLS_SQL.lower())
         conn.close.assert_called_once()
+        with patch.dict(sys.modules,{'pymysql':fake}):
+            billing.query_abills(dict(cfg,tls=True))
+        import ssl
+        options=fake.connect.call_args.kwargs
+        self.assertNotIn('ssl_disabled',options)
+        self.assertEqual(options['ssl'].verify_mode,ssl.CERT_REQUIRED)
+        self.assertTrue(options['ssl'].check_hostname)
     def test_cache_signature_and_expiry(self):
         from unittest.mock import patch
         cfg=dict(mode='abills',host='192.168.100.6',database='abills',user='reader',password='secret')
