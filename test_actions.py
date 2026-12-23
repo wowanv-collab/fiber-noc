@@ -37,6 +37,35 @@ class Actions(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError,'not explicitly allowed'): cli.set_vlan3000(OLT,NAME,MAC,1)
             self.assertEqual(sum(c.startswith('epon onu port') for c in sent),int(allowed))
+    def test_vlan_readback_variants(self):
+        for label in ('Default VLAN ID','VLAN ID'):
+            raw=f'Interface       : EPON0/10:3\r\nUNI             : 1\r\nVLAN mode       : tag\r\n{label}         : 3000\r\nTPID            : 0x8100\r\n'
+            self.assertEqual(cli.vlan_state(raw),('tag',3000))
+        self.assertEqual(cli.vlan_state('VLAN mode: transparent'),('transparent',None))
+        for extra in ('VLAN ID: 71','VLAN ID: 3000abc','VLAN ID: 4095','VLAN mode: transparent'):
+            self.assertIsNone(cli.vlan_state('VLAN mode: tag\nDefault VLAN ID: 3000\n'+extra)[0])
+    def test_vlan_new_firmware_already_configured_and_verified_write(self):
+        for initial in (3000,71):
+            sent=[]
+            @contextmanager
+            def fake(olt,operation=None):
+                def run(cmd):
+                    sent.append(cmd)
+                    if cmd.startswith('show epon active-onu'): return ACTIVE
+                    if cmd=='show running-config': return CONFIG
+                    if cmd.startswith('show') and 'ctc vlan' in cmd:
+                        vid=3000 if any(c.startswith('epon onu port') for c in sent) else initial
+                        return f'Interface : {NAME}\nUNI : 1\nVLAN mode : tag\nVLAN ID : {vid}\nTPID : 0x8100'
+                    if cmd=='config': return 'OLT_config#'
+                    if cmd.startswith('interface '): return 'OLT_config_epon0/1:1#'
+                    return 'OLT#'
+                yield run
+            with patch('cli.session',fake),patch('cli.known_firmware'):
+                result=cli.set_vlan3000(dict(OLT,vlan_tag_pvid=False),NAME,MAC,1)
+                self.assertIn('already configured' if initial==3000 else 'verified',result)
+            self.assertEqual(sum(c.startswith('epon onu port') for c in sent),int(initial!=3000))
+            self.assertNotIn('epon onu port 1 ctc vlan mode tag pvid 3000',sent)
+
     def test_reboot_checks_mac(self):
         sent=[]
         @contextmanager
@@ -79,3 +108,4 @@ class Actions(unittest.TestCase):
                 run('epon reboot onu interface epon0/1:1')
             self.assertEqual([call.kwargs['timeout'] for call in ex.call_args_list],[30,30,15])
 if __name__=='__main__':unittest.main()
+
