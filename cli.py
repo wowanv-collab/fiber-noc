@@ -427,9 +427,19 @@ def reboot_onu(olt,name,mac,progress=lambda stage:None):
         return dict(sent=True,ack=True,previous=previous,sent_at=sent_at)
 
 def vlan_state(raw):
-    mode=re.search(r'(?im)^\s*VLAN mode\s*:\s*(\S+)',raw)
-    vid=re.search(r'(?im)^\s*Default VLAN ID\s*:\s*(\d+)',raw)
-    return ((mode[1].lower() if mode else None),int(vid[1]) if vid else None)
+    # Firmware variants print either "Default VLAN ID" or "VLAN ID".
+    # Reject conflicting or malformed read-back values rather than guessing.
+    modes={v.strip().lower() for v in re.findall(r'(?im)^[ \t]*VLAN[ \t]+mode[ \t]*:[ \t]*([^\r\n]*)',raw)}
+    values={v.strip() for v in re.findall(r'(?im)^[ \t]*(?:Default[ \t]+)?VLAN[ \t]+ID[ \t]*:[ \t]*([^\r\n]*)',raw)}
+    mode=next(iter(modes)) if len(modes)==1 else None
+    vid=None
+    if values and all(re.fullmatch(r'[0-9]{1,4}',v) for v in values):
+        numbers={int(v) for v in values}
+        if len(numbers)==1:
+            candidate=next(iter(numbers))
+            if 0<=candidate<=4094: vid=candidate
+    if len(values)>0 and vid is None: mode=None
+    return mode,vid
 
 def vlan_command(olt):
     suffix='pvid 3000' if olt.get('vlan_tag_pvid') is True else '3000'
@@ -621,3 +631,4 @@ def add_macs(olt,behind,onus=None):
     if onus is not None:
         for o in onus: o.setdefault('vlans',set()).update(str(r['vlan']) for r in data['fdb'].get(o['onu'],[]))
     return behind
+
