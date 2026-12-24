@@ -361,6 +361,12 @@ def allowed_show(cmd):
 def allowed_action(olt,operation,cmd):
     if not operation: return False
     kind,name,port=operation
+    if kind=='migration3000':
+        return (olt.get('allow_vlan3000') is True and isinstance(name,tuple) and 1<=len(name)<=10
+                and all(re.fullmatch(r'EPON[0-9]+/[0-9]+:[0-9]+',n) for n in name) and port==1
+                and cmd in ('config','exit',vlan_command(olt),*('interface '+n.lower() for n in name)))
+    if kind=='migration-save':
+        return olt.get('allow_vlan3000') is True and name==() and port==0 and cmd=='write all'
     if kind=='trunk3000':
         return (olt.get('allow_trunk3000') is True and isinstance(name,tuple) and 0<=len(name)<=32 and (name or port is True)
                 and all(TRUNK_PORT.fullmatch(n) for n in name)

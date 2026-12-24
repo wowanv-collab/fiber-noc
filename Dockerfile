@@ -3,7 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends snmp && rm -rf 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY network_map.py billing.py manage_users.py security.py scheduler.py app.py bdcom_onu.py snmp.py cli.py mikrotik.py check.py ipcheck.py ./
+COPY migration.py network_map.py billing.py manage_users.py security.py scheduler.py app.py bdcom_onu.py snmp.py cli.py mikrotik.py check.py ipcheck.py ./
 RUN chmod 0644 /app/*.py
 # config.json, onu.db та report.txt лежать у /data
 WORKDIR /data

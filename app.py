@@ -5,6 +5,7 @@ import uvicorn
 import security
 import billing
 import network_map
+import migration
 import ssl
 from fastapi import FastAPI, Request, Query
 from typing import Annotated
@@ -85,6 +86,7 @@ def db():
                 CREATE INDEX IF NOT EXISTS traffic_samples_ts ON traffic_samples(ts);
                 CREATE TABLE IF NOT EXISTS traffic_rollup(nas TEXT,host TEXT,iface TEXT,period INT,bucket INT,n INT,rx_sum REAL,tx_sum REAL,rx_peak REAL,tx_peak REAL,PRIMARY KEY(nas,host,iface,period,bucket));
                 CREATE INDEX IF NOT EXISTS traffic_rollup_expiry ON traffic_rollup(period,bucket);
+                CREATE TABLE IF NOT EXISTS migration_jobs(id TEXT PRIMARY KEY,owner TEXT NOT NULL,state TEXT NOT NULL,created INT NOT NULL,data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS fdb_cache(olt TEXT,name TEXT,mac TEXT,vlan INT,seen INT,PRIMARY KEY(olt,name,mac,vlan));
                 """)
                 c.executescript(network_map.SCHEMA)
@@ -419,7 +421,7 @@ def page(body, refresh=True, section="dashboard"):
     role=identity[1] if identity else "admin"
     routes=[("dashboard","/","▦","Огляд"),("traffic","/traffic","↗","Трафік"),("subscribers","/subscribers","◉","Абоненти / ONU"),("map","/network-map","⌖","Карта мережі"),("billing","/billing","▣","Білінг")]
     if role=="admin":
-        routes += [("olts","/olts","▤","OLT"),("mikrotik","/mikrotiks","⌘","MikroTik")]
+        routes += [("olts","/olts","▤","OLT"),("migration","/migration","⇄","Public IP Migration"),("mikrotik","/mikrotiks","⌘","MikroTik")]
     if role in ("admin","technician"):
         routes += [("diagnostics","/diagnostics","⌁","Діагностика")]
     if role=="admin": routes += [("polling","/polling","⚙","Опитування"),("users","/users","♟","Користувачі")]
@@ -428,7 +430,7 @@ def page(body, refresh=True, section="dashboard"):
     logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.12</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.12<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.12 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.13</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.13<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.13 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def login_page(message="",status=200):
@@ -1815,6 +1817,206 @@ async def olt_trunks_apply(request:Request):
         result='Не підтверджено: '+(str(exc) if isinstance(exc,(ValueError,PermissionError)) else type(exc).__name__)+'. Перевірте вручну перед повтором.'
     return trunk_page(target,'<h2>Результат</h2><p>'+html.escape(result)+'</p><p><a href="/olts/backup">Резервні копії</a></p>')
 
+# Public IP Migration. One background worker; no automatic retry or flash write.
+MIGRATION_POOL=ThreadPoolExecutor(max_workers=1)
+
+def migration_user():
+    identity=security.IDENTITY.get()
+    if not identity or security.accounts(CFG).get(identity[0],{}).get('role')!='admin':
+        raise PermissionError('Admin required')
+    return identity[0]
+
+def migration_target(name,user):
+    if security.accounts(CFG).get(user,{}).get('role')!='admin': raise PermissionError('Admin required')
+    target=next((o for o in CFG['olts'] if o['name']==name and o.get('user') and o.get('allow_vlan3000') is True),None)
+    if target is None: raise ValueError('OLT / ONU VLAN write disabled')
+    return target
+
+def migration_binding(olt):
+    return [olt['host'],int(olt.get('port') or 23),vlan_command(olt)]
+
+def migration_discover(macs):
+    p=settings(CFG)
+    with closing(db()) as c:
+        onus=c.execute('SELECT olt,name,mac,online,seen,ips FROM onu').fetchall()
+        fdb=c.execute('SELECT olt,name,mac,seen FROM fdb_cache').fetchall()
+    return migration.resolve(macs,onus,fdb,int(time.time()),max(180,p['status']*3),max(600,p['fdb']*3))
+
+def migration_page(body,refresh=False):
+    return page('<div class="box"><h1>Public IP Migration</h1>'+body+'</div>',refresh,'migration')
+
+def migration_error_text(exc):
+    msg=str(exc) if isinstance(exc,(ValueError,PermissionError)) else type(exc).__name__
+    for o in CFG['olts']:
+        for k in ('password','enable','community'):
+            secret=o.get(k)
+            if isinstance(secret,str) and secret: msg=msg.replace(secret,'[redacted]')
+    return msg[:400]
+
+def migration_error(exc):
+    return html.escape(migration_error_text(exc))
+
+def migration_job(id,user):
+    if not re.fullmatch(r'[a-f0-9]{32}',id or ''): raise ValueError('Invalid job ID')
+    with closing(db()) as c:
+        r=c.execute('SELECT * FROM migration_jobs WHERE id=? AND owner=?',(id,user)).fetchone()
+    if not r: raise ValueError('Job not found')
+    return r['state'],r['created'],json.loads(r['data'])
+
+def migration_update(id,data,state):
+    with closing(db()) as c,c:
+        c.execute('UPDATE migration_jobs SET data=?,state=? WHERE id=?',(json.dumps(data),state,id))
+
+def migration_lock_work(target,user,fn,write=False):
+    with TELNET_LIMIT,device_lock(target,CLI_LOCKS):
+        if migration_target(target['name'],user) is not target: raise ValueError('OLT settings changed')
+        if write:
+            with REBOOT_LOCK:
+                if any(j['olt']==target['name'] and j['stage'] in REBOOT_PENDING for j in REBOOT_JOBS.values()): raise ValueError('Reboot in progress')
+            key=(target['name'],'onu-write')
+            if write!='flash' and time.monotonic()<MANUAL_DUE.get(key,0): raise ValueError('Wait 60 seconds before another action')
+            MANUAL_DUE[key]=time.monotonic()+60
+        return fn()
+
+@app.get('/migration')
+def migration_home():
+    user=migration_user()
+    body='<p>Вставте MAC роутера або ONU (один чи декілька MAC на рядок; IP можна залишити поряд). Білінг, IP та DHCP не змінюються.</p><form method="post" action="/migration/discover"><textarea name="macs" rows="8" maxlength="24000" required placeholder="MAC або IP + MAC"></textarea><p><button>Знайти ONU</button></p></form><p class="muted">До 300 MAC за імпорт; до 10 ONU за один пакет. Почніть з однієї ONU. VLAN 3000 має бути налаштований на BGP, NAS, uplink і EPON. Доступ лише Admin.</p><h2>Останні операції</h2>'
+    with closing(db()) as c:
+        for r in c.execute('SELECT id,state,created FROM migration_jobs WHERE owner=? ORDER BY created DESC LIMIT 20',(user,)):
+            body+='<p><a href="/migration/job?id='+r['id']+'">'+time.strftime('%Y-%m-%d %H:%M UTC',time.gmtime(r['created']))+'</a> · '+html.escape(r['state'])+'</p>'
+    return migration_page(body)
+
+@app.post('/migration/discover')
+async def migration_discovery(request:Request):
+    if (f:=await form_data(request)) is None: return Response(status_code=403)
+    migration_user()
+    try: macs=migration.parse_list(f.get('macs','')); rows=migration_discover(macs)
+    except Exception as exc: return migration_page('<p>'+migration_error(exc)+'</p>')
+    body='<p>Знайдено '+str(sum(r['status']=='candidate' for r in rows))+' із '+str(len(rows))+' MAC. Дані кешу — лише кандидати; наступний крок перевірить реальний OLT.</p><form method="post" action="/migration/preview"><div class="scroll"><table><tr><th>Вибір<th>Введений MAC<th>Тип<th>OLT / ONU<th>ONU MAC<th>IP у кеші<th>Статус</tr>'
+    for r in rows:
+        ok=r['status']=='candidate' and any(o['name']==r.get('olt') and o.get('allow_vlan3000') is True and o.get('user') for o in CFG['olts'])
+        body+='<tr><td>'+('<input type="checkbox" name="macs" value="'+r['input']+'">' if ok else '—')
+        for v in (r['input'],r.get('kind','—'),r.get('olt','')+' '+r.get('name',''),r.get('mac','—'),r.get('ips','—'),r['status'] if ok or r['status']!='candidate' else 'write disabled'):
+            body+='<td>'+html.escape(str(v))
+        body+='</tr>'
+    return migration_page(body+'</table></div><button>Перевірити вибрані ONU (до 10)</button></form><p><a href="/migration">Новий імпорт</a></p>')
+
+@app.post('/migration/preview')
+async def migration_preview(request:Request):
+    if (f:=await form_data(request,multi=('macs',))) is None: return Response(status_code=403)
+    user=migration_user()
+    try:
+        macs=migration.parse_list('\n'.join(f.get('macs',[])))
+        rows=migration_discover(macs)
+        if any(r['status']!='candidate' for r in rows): raise ValueError('MAC link changed; repeat discovery')
+        items=migration.targets(rows)
+        groups={}
+        for t in items: groups.setdefault(t['olt'],[]).append(t)
+        plan={}
+        for name,entries in groups.items():
+            target=migration_target(name,user)
+            checked=await run_in_threadpool(migration_lock_work,target,user,lambda:migration.preview(target,entries))
+            plan[name]={'binding':migration_binding(target),'items':checked,'events':[],'flash':'not saved'}
+        id=secrets.token_hex(16)
+        with closing(db()) as c,c:
+            c.execute('INSERT INTO migration_jobs VALUES(?,?,?,?,?)',(id,user,'preview',int(time.time()),json.dumps(plan)))
+    except Exception as exc: return migration_page('<p>Preview blocked: '+migration_error(exc)+'</p><a href="/migration">Назад</a>')
+    body='<p>Перевірено live MAC,UNI 1, поточний VLAN, PON та наявність trunk uplink з VLAN 3000. Підтвердіть, що це правильний шлях до BGP, IP/DHCP готові. Можливий обрив сесії абонента. Зміна стосується всіх пристроїв за UNI 1; переконайтесь, що на ньому немає інших абонентів. Інші UNI/шаблони не змінюються.</p><table><tr><th>OLT / ONU<th>ONU MAC<th>MAC зі списку<th>До<th>Після</tr>'
+    for name,g in plan.items():
+        for t in g['items']:
+            body+='<tr>'+''.join('<td>'+html.escape(str(v)) for v in (name+' / '+t['name'],t['mac'],', '.join(t['inputs']),t['before'],3000))+'</tr>'
+    body+='</table><form method="post" action="/migration/apply">'+field('id','',id,'hidden')+'<label><input type="checkbox" name="confirm" value="yes" required> Підтверджую перенесення вибраних ONU та готовність BGP/DHCP</label><button>Запустити пакет</button></form><p>Перед змінами — бекап кожної OLT. Після помилки пакет зупиниться; flash лише окремим підтвердженням.</p>'
+    return migration_page(body)
+
+def migration_worker(id,user,plan):
+    try:
+        for name,g in plan.items():
+            target=migration_target(name,user)
+            if migration_binding(target)!=g['binding']: raise ValueError('OLT settings changed')
+            def report(stage,value):
+                g['events'].append([stage,value]); migration_update(id,plan,'running')
+            def run():
+                return migration.apply(target,g['items'],lambda raw:store_olt_backup(target,raw),report)
+            g['hash']=migration_lock_work(target,user,run,True)
+            # No flash button for unchanged ONU batches or incomplete writes.
+            g['flash']='ready' if any(v[0]=='attempted' for v in g['events']) else 'not needed'
+            migration_update(id,plan,'running')
+        migration_update(id,plan,'verified')
+    except Exception as exc:
+        # Configuration may already be partially changed; never retry on timeout.
+        g['events'].append(['stopped',migration_error_text(exc)])
+        migration_update(id,plan,'stopped')
+    security.LOG.info('Public IP migration user=%r job=%s finished',user,id)
+
+@app.post('/migration/apply')
+async def migration_apply(request:Request):
+    if (f:=await form_data(request)) is None: return Response(status_code=403)
+    user=migration_user();id=f.get('id','')
+    if f.get('confirm')!='yes': return Response('Потрібне підтвердження',status_code=400)
+    try:
+        state,created,plan=migration_job(id,user)
+        if state!='preview' or time.time()-created>900: raise ValueError('Preview expired or already used')
+        with closing(db()) as c,c:
+            if not c.execute("UPDATE migration_jobs SET state='running' WHERE id=? AND owner=? AND state='preview' AND NOT EXISTS (SELECT 1 FROM migration_jobs WHERE state='running')",(id,user)).rowcount:
+                raise ValueError('Migration running or preview already used')
+        try: MIGRATION_POOL.submit(migration_worker,id,user,plan)
+        except Exception:
+            migration_update(id,plan,'stopped'); raise
+    except Exception as exc: return migration_page('<p>'+migration_error(exc)+'</p>')
+    return Response(status_code=303,headers={'Location':'/migration/job?id='+id})
+
+@app.get('/migration/job')
+def migration_status(id:str=''):
+    user=migration_user()
+    try: state,created,plan=migration_job(id,user)
+    except ValueError: return Response(status_code=404)
+    body='<p>Стан: <strong>'+html.escape(state)+'</strong></p>'
+    if state=='running': body+='<p>Пакет виконується. Якщо сервер перезапускався, не повторюйте операцію до ручної перевірки.</p>'
+    if state=='stopped': body+='<p>Пакет зупинено. Частина змін могла бути виконана. Перевірте усі attempted ONU вручну; автоматичного повтору немає.</p>'
+    for name,g in plan.items():
+        body+='<h2>'+html.escape(name)+'</h2><p>Flash: '+html.escape(g['flash'])+'</p><table><tr><th>ONU<th>До<th>Результат</tr>'
+        for t in g['items']:
+            events=[v[0] for v in g['events'] if v[1]==t['name']]
+            body+='<tr><td>'+html.escape(t['name'])+'<td>'+str(t['before'])+'<td>'+('VLAN 3000 verified' if 'verified' in events else 'attempted — verify manually' if 'attempted' in events else 'not sent')+'</tr>'
+        body+='</table>'
+        for event,value in g['events']:
+            if event=='backup': body+='<p>Бекап: <a href="/olts/backup?file='+urllib.parse.quote(value,safe='')+'">'+html.escape(value)+'</a></p>'
+            if event=='stopped': body+='<p>Зупинка: '+html.escape(value)+'</p>'
+        if state=='verified' and g['flash']=='ready':
+            body+='<form method="post" action="/migration/save">'+field('id','',id,'hidden')+field('olt','',name,'hidden')+'<p>write all зберігає ВСЮ поточну конфігурацію OLT, не лише вибрані ONU. Перевірте доступ абонентів і готовність маршрутизації.</p><label><input type="checkbox" name="confirm" value="yes" required> Підтверджую запис усієї конфігурації у flash</label><button>Зберегти OLT (write all)</button></form>'
+        if g.get('save_result'): body+='<p>'+html.escape(g['save_result'])+'</p>'
+    return migration_page(body+'<p><a href="/migration">Новий пакет</a></p>',5 if state=='running' else False)
+
+@app.post('/migration/save')
+async def migration_save(request:Request):
+    if (f:=await form_data(request)) is None: return Response(status_code=403)
+    user=migration_user();id=f.get('id','');name=f.get('olt','')
+    if f.get('confirm')!='yes': return Response(status_code=400)
+    try:
+        state,created,plan=migration_job(id,user)
+        g=plan.get(name)
+        if state!='verified' or not g or g['flash']!='ready': raise ValueError('No verified migration to save')
+        target=migration_target(name,user)
+        if migration_binding(target)!=g['binding']: raise ValueError('OLT settings changed')
+        # Atomically claim the save so double-clicks cannot issue write all twice.
+        g['flash']='saving'
+        with closing(db()) as c,c:
+            old=c.execute('SELECT data,state FROM migration_jobs WHERE id=? AND owner=?',(id,user)).fetchone()
+            current=json.loads(old['data'])
+            if old['state']!='verified' or current[name]['flash']!='ready' or any(x['flash']=='saving' for x in current.values()): raise ValueError('Save already claimed')
+            current[name]['flash']='saving'
+            if not c.execute('UPDATE migration_jobs SET data=? WHERE id=? AND data=?',(json.dumps(current),id,old['data'])).rowcount: raise ValueError('Save already claimed')
+        plan=current;g=plan[name]
+        try:
+            result=await run_in_threadpool(migration_lock_work,target,user,lambda:migration.save_flash(target,g['items'],g['hash'],lambda raw:store_olt_backup(target,raw)),'flash')
+            g['flash']='acknowledged';g['save_result']=result
+        except Exception as exc:
+            g['flash']='unconfirmed';g['save_result']='Не підтверджено; перевірте вручну: '+migration_error_text(exc)
+        migration_update(id,plan,'verified')
+    except Exception as exc: return migration_page('<p>'+migration_error(exc)+'</p>')
+    return Response(status_code=303,headers={'Location':'/migration/job?id='+id})
+
 @app.post("/olts/delete")
 async def delete_olt(request: Request):
     f = await form_data(request)
@@ -1832,7 +2034,16 @@ if __name__ == "__main__":
         if not security.allowed_device(device.get('host'),CFG): sys.exit('Device host outside allowed networks')
     if "CHANGE" in CFG["web"].get("password", "") or not (CFG['web'].get('password') or CFG['web'].get('password_hash')):
         sys.exit("Задайте свій пароль веб-панелі в config.json")
-    with closing(db()): pass
+    with closing(db()) as c,c:
+        # Process restart means any in-flight CLI may have partially executed.
+        # Never resume or retry an interrupted write automatically.
+        c.execute("UPDATE migration_jobs SET state='stopped' WHERE state='running'")
+        for r in c.execute("SELECT id,data FROM migration_jobs WHERE state='verified'").fetchall():
+            plan=json.loads(r['data'])
+            if any(g['flash']=='saving' for g in plan.values()):
+                for g in plan.values():
+                    if g['flash']=='saving': g['flash']='unconfirmed';g['save_result']='Restart during write; verify manually'
+                c.execute('UPDATE migration_jobs SET data=? WHERE id=?',(json.dumps(plan),r['id']))
     threading.Thread(target=alert_worker,daemon=True).start()
     threading.Thread(target=poller, daemon=True).start()
     threading.Thread(target=billing_worker, daemon=True).start()
