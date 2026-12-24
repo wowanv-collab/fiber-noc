@@ -25,7 +25,7 @@ class TrunkUI(unittest.IsolatedAsyncioTestCase):
                         token=re.search(r'name="csrf" value="([a-f0-9]+)"',p.text)[1]
                         data={'olt':'OLT','csrf':token,'ports':['epon0/1','gigaethernet0/5']}
                         def inspect(olt,names=None):
-                            return cli.trunk_inventory(CONFIG) if names is None else cli.trunk_plan(CONFIG,names,olt)
+                            return ('present',cli.trunk_inventory(CONFIG)[1]) if names is None else (*cli.trunk_plan(CONFIG,names,olt),'present')
                         with patch.object(app,'inspect_trunks',side_effect=inspect),patch.object(app,'add_trunk_vlan3000',return_value='Verified') as apply:
                             r=await client.post('/olts/trunks/inspect',auth=a,data=data,headers=h)
                             self.assertIn('name="ports" value="epon0/1"',r.text)
@@ -39,6 +39,19 @@ class TrunkUI(unittest.IsolatedAsyncioTestCase):
                             r=await client.post('/olts/trunks/apply',auth=a,data={**data,'digest':digest,'confirm':'yes'},headers=h)
                             self.assertIn('Verified',r.text)
                             self.assertEqual(apply.call_count,1)
+                        missing=CONFIG.replace('2000,3000','2000')
+                        def missing_inspect(olt,names=None):
+                            return ('missing',cli.trunk_inventory(missing)[1]) if names is None else (*cli.trunk_plan(missing,names,olt,'missing'),'missing')
+                        with patch.object(app,'inspect_trunks',side_effect=missing_inspect),patch.object(app,'add_trunk_vlan3000',return_value='Verified') as apply:
+                            r=await client.post('/olts/trunks/inspect',auth=a,data=data,headers=h)
+                            self.assertIn('Створити лише VLAN 3000',r.text)
+                            self.assertIn('name="ports" value="epon0/1"',r.text)
+                            r=await client.post('/olts/trunks/preview',auth=a,data=data,headers=h)
+                            self.assertIn('vlan 3000\n'+cli.TRUNK_ADD,r.text)
+                            r=await client.post('/olts/trunks/preview',auth=a,data={**data,'create_only':'yes'},headers=h)
+                            self.assertIn('<pre>vlan 3000</pre>',r.text)
+                            self.assertNotIn('name=ports type=hidden',r.text)
+                            self.assertFalse(apply.called)
             finally:
                 sys.modules.pop('app',None)
                 if prev: sys.modules['app']=prev

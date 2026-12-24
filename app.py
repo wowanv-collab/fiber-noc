@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, Response, FileResponse
 from librouteros import connect
 
 from bdcom_onu import level
-from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED, reboot_onu, read_reboot_state, reboot_confirmed, set_vlan3000, running_backup, vlan_command, inspect_trunks, add_trunk_vlan3000, TRUNK_ADD
+from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED, reboot_onu, read_reboot_state, reboot_confirmed, set_vlan3000, running_backup, vlan_command, inspect_trunks, add_trunk_vlan3000, TRUNK_ADD, VLAN_CREATE
 from mikrotik import record, match_clients, read_arp, api_error, read_interfaces, traffic_sample, traffic_ports, MAX_TRAFFIC_PORTS
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -428,7 +428,7 @@ def page(body, refresh=True, section="dashboard"):
     logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.11</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.11<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.11 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.12</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.12<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.12 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def login_page(message="",status=200):
@@ -1765,10 +1765,11 @@ async def olt_trunks_inspect(request:Request):
     if f is None: return Response(status_code=403)
     try:
         target=trunk_target(f.get('olt'))
-        exists,rows=await run_in_threadpool(trunk_work,target,lambda:inspect_trunks(target))
+        state,rows=await run_in_threadpool(trunk_work,target,lambda:inspect_trunks(target))
     except Exception as exc: return back('Trunk: '+type(exc).__name__)
-    enabled=exists and target.get('allow_trunk3000') is True
-    body='<p>VLAN 3000: '+('знайдено' if exists else 'не знайдено явного визначення; створіть/перевірте вручну')+'</p>'
+    enabled=state in ('present','missing') and target.get('allow_trunk3000') is True
+    status={'present':'знайдено','missing':'відсутній у VLAN database — можна створити','unknown':'стан не підтверджено — запис заблоковано'}
+    body='<p>VLAN 3000: '+status.get(state,status['unknown'])+'</p>'
     if not target.get('allow_trunk3000'): body+='<p>Запис вимкнено в налаштуваннях OLT.</p>'
     body+='<form method="post" action="/olts/trunks/preview">'+field('olt','',target['name'],'hidden')+'<div class="scroll"><table><tr><th>Вибір<th>Порт<th>Режим<th>Дозволені VLAN<th>Статус</tr>'
     for n,r in rows.items():
@@ -1777,6 +1778,8 @@ async def olt_trunks_inspect(request:Request):
         body+='<tr><td>'+('<input type="checkbox" name="ports" value="'+html.escape(n)+'">' if can else '—')+'<td>'+html.escape(r['display'])+'<td>'+html.escape(r['mode'])+'<td>'+html.escape(vlan_summary(r['vlans']))+'<td>'+html.escape(r['reason'] or ('VLAN 3000 є' if present else 'Немає VLAN 3000'))+'</tr>'
     body+='</table></div>'
     if enabled: body+='<button>Попередній перегляд</button>'
+    if enabled and state=='missing':
+        body+='<button name="create_only" value="yes">Створити лише VLAN 3000</button>'
     return trunk_page(target,body+'</form>')
 
 @app.post('/olts/trunks/preview')
@@ -1786,11 +1789,13 @@ async def olt_trunks_preview(request:Request):
     try:
         target=trunk_target(f.get('olt'))
         if target.get('allow_trunk3000') is not True: raise PermissionError('Trunk write disabled')
-        selected,digest=await run_in_threadpool(trunk_work,target,lambda:inspect_trunks(target,f.get('ports',[])))
+        names=[] if f.get('create_only')=='yes' else f.get('ports',[])
+        selected,digest,state=await run_in_threadpool(trunk_work,target,lambda:inspect_trunks(target,names))
     except Exception as exc: return back('Trunk: '+(str(exc) if isinstance(exc,(ValueError,PermissionError)) else type(exc).__name__))
-    body='<p>Буде додано лише VLAN 3000, без заміни списку, зміни режиму або шаблону ONU. Перевірте, чи це правильні uplink / PON.</p><table><tr><th>Порт<th>До<th>Після</tr>'
+    body=('<p><strong>VLAN 3000 відсутній: перед налаштуванням портів його буде створено.</strong></p>' if state=='missing' else '<p>VLAN 3000 уже існує.</p>')+'<p>Наявні VLAN, режими і шаблони ONU не змінюються. Перевірте вибрані uplink / PON.</p><table><tr><th>Порт<th>До<th>Після</tr>'
     for n,v in selected.items(): body+='<tr><td>'+html.escape(n)+'<td>'+vlan_summary(v)+'<td>'+vlan_summary(sorted(set(v)|{3000}))+'</tr>'
-    body+='</table><pre>'+html.escape(TRUNK_ADD)+'</pre><p>Перед записом автоматичний бекап. Змінюється running-config; flash не зберігається. Можливий вплив на мережу.</p><form method="post" action="/olts/trunks/apply">'+field('olt','',target['name'],'hidden')+field('digest','',digest,'hidden')+''.join(field('ports','',n,'hidden') for n in selected)+'<label><input type="checkbox" name="confirm" value="yes" required> Підтверджую вибрані порти</label><button>Додати VLAN 3000</button></form>'
+    commands=([VLAN_CREATE] if state=='missing' else [])+([TRUNK_ADD] if selected else [])
+    body+='</table><pre>'+html.escape('\n'.join(commands))+'</pre><p>Перед записом автоматичний бекап. Змінюється running-config; flash не зберігається. Можливий вплив на мережу.</p><form method="post" action="/olts/trunks/apply">'+field('olt','',target['name'],'hidden')+field('digest','',digest,'hidden')+''.join(field('ports','',n,'hidden') for n in selected)+'<label><input type="checkbox" name="confirm" value="yes" required> Підтверджую створення / додавання VLAN 3000 за цим планом</label><button>Застосувати VLAN 3000</button></form>'
     return trunk_page(target,body)
 
 @app.post('/olts/trunks/apply')

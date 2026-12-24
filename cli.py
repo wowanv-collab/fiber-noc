@@ -351,7 +351,7 @@ IDENTITY_CACHE = {}
 COMMAND_CACHE = {}
 
 def allowed_show(cmd):
-    return (cmd in ('show version','show ver','show running-config') or
+    return (cmd in ('show version','show ver','show running-config','show vlan','show vlan id 3000') or
             bool(re.fullmatch(r'show epon (?:active-onu|onu-information) interface epon\d+/\d+',cmd)) or
             bool(re.fullmatch(r'show epon interface epon\d+/\d+:\d+ onu port [1-8] ctc vlan',cmd)) or
             any(cmd in candidates for candidates in COMMAND_CANDIDATES.values()) or
@@ -362,9 +362,10 @@ def allowed_action(olt,operation,cmd):
     if not operation: return False
     kind,name,port=operation
     if kind=='trunk3000':
-        return (olt.get('allow_trunk3000') is True and isinstance(name,tuple) and 0<len(name)<=32
+        return (olt.get('allow_trunk3000') is True and isinstance(name,tuple) and 0<=len(name)<=32 and (name or port is True)
                 and all(TRUNK_PORT.fullmatch(n) for n in name)
-                and cmd in ('config','exit',TRUNK_ADD,*('interface '+n for n in name)))
+                and (cmd in ('config','exit',*('interface '+n for n in name)) or
+                     (bool(name) and cmd==TRUNK_ADD) or (port is True and cmd==VLAN_CREATE)))
     if not re.fullmatch(r'EPON[0-9]+/[0-9]+:[0-9]+',name): return False
     if kind=='reboot' and olt.get('allow_reboot') is True:
         return cmd=='epon reboot onu interface '+name.lower()
@@ -514,6 +515,7 @@ def backup_text(raw):
 # Physical ports only: never ONU logical interfaces, never access ports.
 TRUNK_PORT = re.compile(r'(?:tgigaethernet|gigaethernet|epon)[0-9]{1,2}/[0-9]{1,3}')
 TRUNK_ADD = 'switchport trunk vlan-allowed add 3000'
+VLAN_CREATE = 'vlan 3000'
 
 def vlan_set(value):
     result=set()
@@ -546,23 +548,60 @@ def trunk_inventory(raw):
                         reason=reason,display=m[1].strip())
     return vlan_exists,rows
 
-def trunk_plan(raw,names,olt):
+def vlan_table_state(raw):
+    # Actual BDCOM table: VLAN Status Name Ports. A name or VLAN number
+    # appearing in a description is not evidence of an existing VLAN.
+    lines=clean(raw).splitlines()
+    header=next((i for i,x in enumerate(lines) if re.fullmatch(r'\s*VLAN\s+Status\s+Name\s+Ports\s*',x,re.I)),None)
+    if header is None: return None
+    rows=set()
+    for line in lines[header+1:]:
+        m=re.match(r'^\s*(\d{1,4})\s+(?:Static|Dynamic)\s+\S+',line,re.I)
+        if m: rows.add(int(m[1]))
+    return 'present' if 3000 in rows else None
+
+def vlan3000_state(run,raw):
+    # Exact missing message supplied by the operator on their BDCOM OLT.
+    # Unknown/rejected/empty output is NOT proof of absence.
+    configured,_=trunk_inventory(raw)
+    try:
+        out=run('show vlan id 3000')
+        if vlan_table_state(out)=='present': return 'present'
+        if re.search(r'(?im)^\s*%?\s*VLAN 3000 not found in current VLAN database[.!]?\s*$',clean(out)):
+            return 'unknown' if configured else 'missing'
+    except CommandRejected:
+        pass
+    try:
+        if vlan_table_state(run('show vlan'))=='present': return 'present'
+    except CommandRejected:
+        pass
+    # Older firmware may omit the targeted table; explicit config is
+    # positive evidence only, never negative evidence.
+    return 'present' if configured else 'unknown'
+
+def trunk_plan(raw,names,olt,state=None):
     exists,rows=trunk_inventory(raw)
-    if not exists: raise ValueError('VLAN 3000 not explicitly defined on OLT; create/verify it manually first')
-    if not 1<=len(names)<=32 or len(set(names))!=len(names): raise ValueError('Select 1–32 distinct physical ports')
+    if state is None: state='present' if exists else 'unknown'
+    if state not in ('present','missing'): raise ValueError('VLAN 3000 state unknown; no write allowed')
+    if state=='missing' and exists: raise ValueError('Conflicting VLAN 3000 state')
+    if not 0<=len(names)<=32 or len(set(names))!=len(names) or (not names and state!='missing'):
+        raise ValueError('Select 1–32 distinct physical ports, or create missing VLAN only')
     selected={}
     for n in sorted(names):
         if not TRUNK_PORT.fullmatch(n) or n not in rows or rows[n]['reason']:
             raise ValueError('Selected port is not an eligible active trunk')
         selected[n]=rows[n]['vlans']
-    payload=json.dumps([olt['host'],int(olt.get('port') or 23),selected],sort_keys=True,separators=(',',':'))
+    payload=json.dumps([olt['host'],int(olt.get('port') or 23),state,selected],sort_keys=True,separators=(',',':'))
     return selected,hashlib.sha256(payload.encode()).hexdigest()
 
 def inspect_trunks(olt,names=None):
     with session(olt) as run:
         known_firmware(olt,run)
         raw=run('show running-config')
-    return trunk_inventory(raw) if names is None else trunk_plan(raw,names,olt)
+        state=vlan3000_state(run,raw)
+    if names is None: return state,trunk_inventory(raw)[1]
+    selected,digest=trunk_plan(raw,names,olt,state)
+    return selected,digest,state
 
 def trunk_prompt(reply,name):
     # BDCOM models abbreviate epon/giga/tgiga in config prompts.
@@ -572,18 +611,38 @@ def trunk_prompt(reply,name):
     return bool(re.search(r'(?i)(?:_|\(|-)' + alias+re.escape(number)+r'\)?#$',last))
 
 def add_trunk_vlan3000(olt,names,digest,save_backup):
-    op=('trunk3000',tuple(names),0)
-    if not allowed_action(olt,op,TRUNK_ADD): raise PermissionError('Trunk VLAN write not enabled')
+    op=('trunk3000',tuple(names),True)
+    if not allowed_action(olt,op,VLAN_CREATE): raise PermissionError('Trunk VLAN write not enabled')
     with session(olt,operation=op) as run:
         known_firmware(olt,run)
         raw=run('show running-config')
-        selected,current=trunk_plan(raw,names,olt)
-        if current!=digest: raise ValueError('Trunk configuration changed; preview again')
+        state=vlan3000_state(run,raw)
+        selected,current=trunk_plan(raw,names,olt,state)
+        if current!=digest: raise ValueError('Trunk or VLAN configuration changed; preview again')
         todo=[n for n,v in selected.items() if 3000 not in v]
-        if not todo: return 'VLAN 3000 already allowed; no change'
+        if not todo and state=='present': return 'VLAN 3000 already allowed; no change'
         backup=save_backup(backup_text(raw))
         attempted=[]
+        creation_attempted=False
         try:
+            if state=='missing':
+                if not re.search(r'(?i)(?:_config|\(config\))#\s*$',run('config')):
+                    raise ValueError('Configuration prompt not verified')
+                creation_attempted=True
+                reply=run(VLAN_CREATE)
+                if re.search(r'(?im)^\s*%?\s*(?:error|fail(?:ed|ure)?|not supported|not found|no such)',reply):
+                    raise ValueError('OLT rejected VLAN creation')
+                if re.search(r'(?i)(?:_config_vlan[ _]?3000|\(config-vlan\))#\s*$',reply):
+                    reply=run('exit')
+                if not re.search(r'(?i)(?:_config|\(config\))#\s*$',reply):
+                    raise ValueError('VLAN creation prompt not verified')
+                run('exit')
+                fresh=run('show running-config')
+                if vlan3000_state(run,fresh)!='present':
+                    raise ValueError('Created VLAN not confirmed; no port changes sent')
+                fresh_rows=trunk_inventory(fresh)[1]
+                if any(n not in fresh_rows or fresh_rows[n]['reason'] or fresh_rows[n]['vlans']!=v for n,v in selected.items()):
+                    raise ValueError('Selected ports changed during VLAN creation; preview again')
             for n in todo:
                 if not re.search(r'(?i)(?:_config|\(config\))#\s*$',run('config')):
                     raise ValueError('Configuration prompt not verified')
@@ -594,14 +653,17 @@ def add_trunk_vlan3000(olt,names,digest,save_backup):
                 if re.search(r'(?im)^\s*%?\s*(?:error|fail(?:ed|ure)?|not supported|not found|no such)',reply):
                     raise ValueError('OLT rejected additive VLAN command')
                 run('exit'); run('exit')
-            after,_=trunk_plan(run('show running-config'),names,olt)
-            if any(set(after[n])!=set(v)|{3000} for n,v in selected.items()):
+            fresh=run('show running-config')
+            if vlan3000_state(run,fresh)!='present': raise ValueError('VLAN 3000 read-back not verified')
+            after=trunk_inventory(fresh)[1]
+            if any(n not in after or after[n]['reason'] or set(after[n]['vlans'])!=set(v)|{3000} for n,v in selected.items()):
                 raise ValueError('Read-back differs from expected VLAN list')
         except Exception as exc:
-            raise ValueError('Stopped; attempted ports: '+(', '.join(attempted) or 'none')+
+            raise ValueError('Stopped; VLAN creation attempted: '+('yes' if creation_attempted else 'no')+
+                             '; attempted ports: '+(', '.join(attempted) or 'none')+
                              '; backup: '+backup+'; '+type(exc).__name__+
                              '; verify manually before retry') from exc
-        return 'Verified: '+', '.join(todo)+'; backup: '+backup+'; running config only'
+        return 'Verified: '+('VLAN 3000 created; ' if creation_attempted else '')+(', '.join(todo) or 'no port changes')+'; backup: '+backup+'; running config only'
 
 def parse_version(text):
     m=VERSION.search(clean(text))
