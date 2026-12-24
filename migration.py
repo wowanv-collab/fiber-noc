@@ -82,9 +82,9 @@ def live_state(run,olt,items,raw):
             where={n for n,rows in fdb.items() if any(x['mac']==m and x['type'].lower()=='dynamic' for x in rows)}
             if where!={name}: raise ValueError('Live client MAC association not unique: '+name)
         show=f'show epon interface {name.lower()} onu port 1 ctc vlan'
-        mode,vid=cli.vlan_state(run(show))
+        mode,vid,source=cli.read_uni_vlan(run,name,1,raw)
         if mode!='tag' or not vid or not 1<=vid<=4094: raise ValueError('Unsupported/missing existing UNI VLAN: '+name)
-        result.append({**t,'before':vid})
+        result.append({**t,'before':vid,'before_source':source})
     return result
 
 def preview(olt,items):
@@ -111,9 +111,9 @@ def apply(olt,items,backup,report):
             name=t['name']
             cli.verify_live_onu(run,name,t['mac'])
             show=f'show epon interface {name.lower()} onu port 1 ctc vlan'
-            if cli.vlan_state(run(show))!=('tag',t['before']): raise ValueError('VLAN changed: '+name)
+            if cli.read_uni_vlan(run,name)[:2]!=('tag',t['before']): raise ValueError('VLAN changed: '+name)
             if t['before']==3000:
-                report('verified',name)
+                report('verified-config' if t.get('before_source')=='running-config' else 'verified',name)
                 continue
             if not re.search(r'(?i)(?:_config|\(config\))#\s*$',run('config')): raise ValueError('Config prompt not verified')
             if not re.search(r'(?i)(?:_|\(|-)(?:epon|e)'+re.escape(name[4:])+r'\)?#\s*$',run('interface '+name.lower())): raise ValueError('ONU prompt not verified')
@@ -121,8 +121,9 @@ def apply(olt,items,backup,report):
             reply=run(cmd)
             if re.search(r'(?im)^\s*%?\s*(?:error|fail(?:ed|ure)?|not supported|not found|no such)',reply): raise ValueError('VLAN command rejected')
             run('exit'); run('exit')
-            if cli.vlan_state(run(show))!=('tag',3000): raise ValueError('VLAN read-back failed: '+name)
-            report('verified',name)
+            after=cli.read_uni_vlan(run,name)
+            if after[:2]!=('tag',3000): raise ValueError('VLAN read-back failed: '+name)
+            report('verified-config' if after[2]=='running-config' else 'verified',name)
         fresh=run('show running-config')
         return config_hash(fresh)
 
@@ -135,7 +136,7 @@ def save_flash(olt,items,expected_hash,backup):
         for t in items:
             cli.verify_live_onu(run,t['name'],t['mac'])
             show=f"show epon interface {t['name'].lower()} onu port 1 ctc vlan"
-            if cli.vlan_state(run(show))!=('tag',3000): raise ValueError('UNI read-back failed; no flash write')
+            if cli.read_uni_vlan(run,t['name'],1,raw)[:2]!=('tag',3000): raise ValueError('UNI read-back failed; no flash write')
         filename=backup(cli.backup_text(raw))
         result=run('write all')
         if re.search(r'(?im)^\s*%?\s*(?:error|fail(?:ed|ure)?|not supported|not found|no such)',result):

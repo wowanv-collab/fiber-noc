@@ -352,6 +352,7 @@ COMMAND_CACHE = {}
 
 def allowed_show(cmd):
     return (cmd in ('show version','show ver','show running-config','show vlan','show vlan id 3000') or
+            bool(re.fullmatch(r'show running-config interface epon[0-9]+/[0-9]+:[0-9]+',cmd)) or
             bool(re.fullmatch(r'show epon (?:active-onu|onu-information) interface epon\d+/\d+',cmd)) or
             bool(re.fullmatch(r'show epon interface epon\d+/\d+:\d+ onu port [1-8] ctc vlan',cmd)) or
             any(cmd in candidates for candidates in COMMAND_CANDIDATES.values()) or
@@ -446,13 +447,54 @@ def vlan_state(raw):
     values={v.strip() for v in re.findall(r'(?im)^[ \t]*(?:Default[ \t]+)?VLAN[ \t]+ID[ \t]*:[ \t]*([^\r\n]*)',raw)}
     mode=next(iter(modes)) if len(modes)==1 else None
     vid=None
-    if values and all(re.fullmatch(r'[0-9]{1,4}',v) for v in values):
-        numbers={int(v) for v in values}
+    parsed=[re.fullmatch(r'([0-9]{1,4})(?:[ \t]+priority[ \t]+[0-7])?',v,re.I) for v in values]
+    if parsed and all(parsed):
+        numbers={int(m[1]) for m in parsed}
         if len(numbers)==1:
             candidate=next(iter(numbers))
             if 0<=candidate<=4094: vid=candidate
     if len(values)>0 and vid is None: mode=None
     return mode,vid
+
+def configured_uni_vlan(raw,name,port=1):
+    """Only explicit settings in the exact ONU interface, never a PON/template."""
+    if not re.fullmatch(r'EPON[0-9]+/[0-9]+:[0-9]+',name) or port!=1: return None
+    blocks=re.findall(r'(?im)^interface[ \t]+(?:epon|e)[ \t]*'+re.escape(name[4:])+r'[ \t]*$([\s\S]*?)(?=^interface[ \t]|^![ \t]*$|\Z)',clean(raw))
+    if len(blocks)!=1: return None
+    lines=re.findall(r'(?im)^[ \t]*epon onu (?:port 1|all-port) ctc vlan mode[ \t]+([^\n]+)',blocks[0])
+    values=[]
+    for line in lines:
+        m=re.fullmatch(r'tag[ \t]+(?:pvid[ \t]+)?([0-9]{1,4})(?:[ \t]+priority[ \t]+([0-7]))?',line.strip(),re.I)
+        if not m or not 1<=int(m[1])<=4094: return None
+        values.append(int(m[1]))
+    if not values or len(set(values))!=1: return None
+    return values[0]
+
+def read_uni_vlan(run,name,port=1,raw=None):
+    """Read CTC when available, otherwise verify explicit running-config.
+    The fallback proves configuration, not the current ONU operational state.
+    """
+    if not re.fullmatch(r'EPON[0-9]+/[0-9]+:[0-9]+',name) or port!=1: raise ValueError('Invalid ONU UNI')
+    show=f'show epon interface {name.lower()} onu port {port} ctc vlan'
+    try:
+        response=run(show)
+    except CommandRejected:
+        response=''
+    mode,vid=vlan_state(response)
+    if mode=='tag' and vid and 1<=vid<=4094: return mode,vid,'CTC'
+    if mode=='transparent': return mode,vid,'CTC'
+    # Do not override an explicit but unsupported/conflicting VLAN response.
+    if re.search(r'(?im)^\s*(?:Default\s+)?VLAN\s+ID\s*:',response) or (mode is not None and mode!='tag'):
+        return mode,vid,'unreadable'
+    if mode is None and re.search(r'(?im)^\s*VLAN\s+mode\s*:',response):
+        return None,None,'unreadable'
+    configured=configured_uni_vlan(raw,name,port) if raw is not None else None
+    if configured is None:
+        try: config=run('show running-config interface '+name.lower())
+        except CommandRejected: config=run('show running-config')
+        configured=configured_uni_vlan(config,name,port)
+    if configured is None: return None,None,'unreadable'
+    return 'tag',configured,'running-config'
 
 def vlan_command(olt):
     suffix='pvid 3000' if olt.get('vlan_tag_pvid') is True else '3000'
@@ -480,12 +522,13 @@ def set_vlan3000(olt,name,mac,port):
     with session(olt,operation=op) as run:
         known_firmware(olt,run)
         verify_live_onu(run,name,mac)
-        if not pon_allows_vlan3000(run('show running-config'),name):
+        raw=run('show running-config')
+        if not pon_allows_vlan3000(raw,name):
             raise ValueError('VLAN 3000 not explicitly allowed on this PON trunk; no action sent')
-        before=vlan_state(run(show))
+        before=read_uni_vlan(run,name,port,raw)
         if before[0] not in ('tag','transparent') or (before[0]=='tag' and not (before[1] and 1<=before[1]<=4094)):
             raise ValueError('unsupported or unreadable existing VLAN mode; no action sent')
-        if before==('tag',3000): return 'VLAN 3000 already configured; no change'
+        if before[:2]==('tag',3000): return 'VLAN 3000 already configured ('+before[2]+'); no change'
         reply=run('config')
         if not re.search(r'(?i)(?:_config|\(config\))[^\n]*#\s*$',reply):
             raise ValueError('configuration prompt not verified; no change sent')
@@ -498,10 +541,10 @@ def set_vlan3000(olt,name,mac,port):
         if re.search(r'(?im)^\s*(?:error|fail(?:ed|ure)?|not supported|not found|no such)',result):
             raise ValueError('OLT reported an error; verify current VLAN')
         run('exit'); run('exit')
-        after=vlan_state(run(show))
-        if after!=('tag',3000):
+        after=read_uni_vlan(run,name,port)
+        if after[:2]!=('tag',3000):
             raise ValueError('VLAN command sent but read-back not verified; check manually, no retry')
-        return f'VLAN 3000 verified (previous mode={before[0]}, PVID={before[1]}); running config only'
+        return f'VLAN 3000 verified via {after[2]} (previous mode={before[0]}, PVID={before[1]}); running config only; check client connectivity' 
 
 def running_backup(olt):
     with session(olt) as run:

@@ -430,7 +430,7 @@ def page(body, refresh=True, section="dashboard"):
     logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.13</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.13<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.13 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.14</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.14<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.14 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def login_page(message="",status=200):
@@ -1922,10 +1922,10 @@ async def migration_preview(request:Request):
         with closing(db()) as c,c:
             c.execute('INSERT INTO migration_jobs VALUES(?,?,?,?,?)',(id,user,'preview',int(time.time()),json.dumps(plan)))
     except Exception as exc: return migration_page('<p>Preview blocked: '+migration_error(exc)+'</p><a href="/migration">Назад</a>')
-    body='<p>Перевірено live MAC,UNI 1, поточний VLAN, PON та наявність trunk uplink з VLAN 3000. Підтвердіть, що це правильний шлях до BGP, IP/DHCP готові. Можливий обрив сесії абонента. Зміна стосується всіх пристроїв за UNI 1; переконайтесь, що на ньому немає інших абонентів. Інші UNI/шаблони не змінюються.</p><table><tr><th>OLT / ONU<th>ONU MAC<th>MAC зі списку<th>До<th>Після</tr>'
+    body='<p>Перевірено live MAC,UNI 1, поточний VLAN, PON та наявність trunk uplink з VLAN 3000. Підтвердіть, що це правильний шлях до BGP, IP/DHCP готові. Якщо CTC недоступний, перевіряємо явний VLAN у running-config; це не підтвердження стану ONU. Можливий обрив сесії абонента. Зміна стосується всіх пристроїв за UNI 1; переконайтесь, що на ньому немає інших абонентів. Інші UNI/шаблони не змінюються.</p><table><tr><th>OLT / ONU<th>ONU MAC<th>MAC зі списку<th>До<th>Після</tr>'
     for name,g in plan.items():
         for t in g['items']:
-            body+='<tr>'+''.join('<td>'+html.escape(str(v)) for v in (name+' / '+t['name'],t['mac'],', '.join(t['inputs']),t['before'],3000))+'</tr>'
+            body+='<tr>'+''.join('<td>'+html.escape(str(v)) for v in (name+' / '+t['name'],t['mac'],', '.join(t['inputs']),str(t['before'])+' ('+t.get('before_source','CTC')+')',3000))+'</tr>'
     body+='</table><form method="post" action="/migration/apply">'+field('id','',id,'hidden')+'<label><input type="checkbox" name="confirm" value="yes" required> Підтверджую перенесення вибраних ONU та готовність BGP/DHCP</label><button>Запустити пакет</button></form><p>Перед змінами — бекап кожної OLT. Після помилки пакет зупиниться; flash лише окремим підтвердженням.</p>'
     return migration_page(body)
 
@@ -1978,7 +1978,7 @@ def migration_status(id:str=''):
         body+='<h2>'+html.escape(name)+'</h2><p>Flash: '+html.escape(g['flash'])+'</p><table><tr><th>ONU<th>До<th>Результат</tr>'
         for t in g['items']:
             events=[v[0] for v in g['events'] if v[1]==t['name']]
-            body+='<tr><td>'+html.escape(t['name'])+'<td>'+str(t['before'])+'<td>'+('VLAN 3000 verified' if 'verified' in events else 'attempted — verify manually' if 'attempted' in events else 'not sent')+'</tr>'
+            body+='<tr><td>'+html.escape(t['name'])+'<td>'+str(t['before'])+'<td>'+('VLAN 3000 verified (CTC)' if 'verified' in events else 'VLAN 3000 verified (running-config only; verify client)' if 'verified-config' in events else 'attempted — verify manually' if 'attempted' in events else 'not sent')+'</tr>'
         body+='</table>'
         for event,value in g['events']:
             if event=='backup': body+='<p>Бекап: <a href="/olts/backup?file='+urllib.parse.quote(value,safe='')+'">'+html.escape(value)+'</a></p>'
