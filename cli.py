@@ -1,5 +1,7 @@
 """Read-only BDCOM EPON collectors with firmware identity and bounded fallbacks."""
 import re
+import hashlib
+import json
 import time
 from dataclasses import dataclass
 from contextlib import contextmanager
@@ -359,6 +361,10 @@ def allowed_show(cmd):
 def allowed_action(olt,operation,cmd):
     if not operation: return False
     kind,name,port=operation
+    if kind=='trunk3000':
+        return (olt.get('allow_trunk3000') is True and isinstance(name,tuple) and 0<len(name)<=32
+                and all(TRUNK_PORT.fullmatch(n) for n in name)
+                and cmd in ('config','exit',TRUNK_ADD,*('interface '+n for n in name)))
     if not re.fullmatch(r'EPON[0-9]+/[0-9]+:[0-9]+',name): return False
     if kind=='reboot' and olt.get('allow_reboot') is True:
         return cmd=='epon reboot onu interface '+name.lower()
@@ -493,6 +499,9 @@ def set_vlan3000(olt,name,mac,port):
 def running_backup(olt):
     with session(olt) as run:
         raw=run('show running-config')
+    return backup_text(raw)
+
+def backup_text(raw):
     # Strip command echo and final prompt, keep configuration exactly otherwise.
     lines=clean(raw).splitlines()
     if lines and re.search(r'show running-config\s*$',lines[0],re.I): lines.pop(0)
@@ -501,6 +510,98 @@ def running_backup(olt):
     if len(result)<100 or not re.search(r'(?im)^\s*(?:interface |hostname |vlan |!|version )',result):
         raise ValueError('running-config output not recognized; no backup saved')
     return result
+
+# Physical ports only: never ONU logical interfaces, never access ports.
+TRUNK_PORT = re.compile(r'(?:tgigaethernet|gigaethernet|epon)[0-9]{1,2}/[0-9]{1,3}')
+TRUNK_ADD = 'switchport trunk vlan-allowed add 3000'
+
+def vlan_set(value):
+    result=set()
+    for part in value.split(','):
+        m=re.fullmatch(r' *([0-9]{1,4})(?: *- *([0-9]{1,4}))? *',part)
+        if not m: return None
+        a,b=int(m[1]),int(m[2] or m[1])
+        if not 1<=a<=b<=4094: return None
+        result.update(range(a,b+1))
+    return result
+
+def trunk_inventory(raw):
+    cfg=backup_text(raw)
+    vlan_exists=any(3000 in (vlan_set(v) or set()) for v in re.findall(r'(?im)^vlan[ \t]+([0-9, \t-]+)$',cfg))
+    rows={}
+    for m in re.finditer(r'(?im)^interface[ \t]+([^\n]+)\n([\s\S]*?)(?=^interface[ \t]|^![ \t]*$|\Z)',cfg):
+        name=re.sub(r'\s+','',m[1]).lower()
+        if not TRUNK_PORT.fullmatch(name): continue
+        block=m[2]
+        modes=re.findall(r'(?im)^\s*switchport mode[ \t]+([^\n]+)',block)
+        allowed=re.findall(r'(?im)^\s*switchport trunk vlan-allowed[ \t]+([^\n]+)',block)
+        vlans=vlan_set(allowed[0].strip()) if len(allowed)==1 else None
+        mode=modes[0].strip().lower() if len(modes)==1 else 'unknown'
+        reason=''
+        if name in rows: reason='duplicate interface'
+        elif re.search(r'(?im)^\s*shutdown\s*$',block): reason='shutdown'
+        elif mode!='trunk': reason='not trunk'
+        elif vlans is None: reason='unreadable VLAN list'
+        rows[name]=dict(mode=mode,vlans=sorted(vlans) if vlans is not None else None,
+                        reason=reason,display=m[1].strip())
+    return vlan_exists,rows
+
+def trunk_plan(raw,names,olt):
+    exists,rows=trunk_inventory(raw)
+    if not exists: raise ValueError('VLAN 3000 not explicitly defined on OLT; create/verify it manually first')
+    if not 1<=len(names)<=32 or len(set(names))!=len(names): raise ValueError('Select 1–32 distinct physical ports')
+    selected={}
+    for n in sorted(names):
+        if not TRUNK_PORT.fullmatch(n) or n not in rows or rows[n]['reason']:
+            raise ValueError('Selected port is not an eligible active trunk')
+        selected[n]=rows[n]['vlans']
+    payload=json.dumps([olt['host'],int(olt.get('port') or 23),selected],sort_keys=True,separators=(',',':'))
+    return selected,hashlib.sha256(payload.encode()).hexdigest()
+
+def inspect_trunks(olt,names=None):
+    with session(olt) as run:
+        known_firmware(olt,run)
+        raw=run('show running-config')
+    return trunk_inventory(raw) if names is None else trunk_plan(raw,names,olt)
+
+def trunk_prompt(reply,name):
+    # BDCOM models abbreviate epon/giga/tgiga in config prompts.
+    family,number=re.fullmatch(r'(tgigaethernet|gigaethernet|epon)([0-9]+/[0-9]+)',name).groups()
+    alias={'epon':'(?:epon|e)','gigaethernet':'(?:gigaethernet|g)','tgigaethernet':'(?:tgigaethernet|tg)'}[family]
+    last=clean(reply).splitlines()[-1].strip() if clean(reply).splitlines() else ''
+    return bool(re.search(r'(?i)(?:_|\(|-)' + alias+re.escape(number)+r'\)?#$',last))
+
+def add_trunk_vlan3000(olt,names,digest,save_backup):
+    op=('trunk3000',tuple(names),0)
+    if not allowed_action(olt,op,TRUNK_ADD): raise PermissionError('Trunk VLAN write not enabled')
+    with session(olt,operation=op) as run:
+        known_firmware(olt,run)
+        raw=run('show running-config')
+        selected,current=trunk_plan(raw,names,olt)
+        if current!=digest: raise ValueError('Trunk configuration changed; preview again')
+        todo=[n for n,v in selected.items() if 3000 not in v]
+        if not todo: return 'VLAN 3000 already allowed; no change'
+        backup=save_backup(backup_text(raw))
+        attempted=[]
+        try:
+            for n in todo:
+                if not re.search(r'(?i)(?:_config|\(config\))#\s*$',run('config')):
+                    raise ValueError('Configuration prompt not verified')
+                if not trunk_prompt(run('interface '+n),n):
+                    raise ValueError('Physical interface prompt not verified')
+                attempted.append(n)
+                reply=run(TRUNK_ADD)
+                if re.search(r'(?im)^\s*%?\s*(?:error|fail(?:ed|ure)?|not supported|not found|no such)',reply):
+                    raise ValueError('OLT rejected additive VLAN command')
+                run('exit'); run('exit')
+            after,_=trunk_plan(run('show running-config'),names,olt)
+            if any(set(after[n])!=set(v)|{3000} for n,v in selected.items()):
+                raise ValueError('Read-back differs from expected VLAN list')
+        except Exception as exc:
+            raise ValueError('Stopped; attempted ports: '+(', '.join(attempted) or 'none')+
+                             '; backup: '+backup+'; '+type(exc).__name__+
+                             '; verify manually before retry') from exc
+        return 'Verified: '+', '.join(todo)+'; backup: '+backup+'; running config only'
 
 def parse_version(text):
     m=VERSION.search(clean(text))

@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, Response, FileResponse
 from librouteros import connect
 
 from bdcom_onu import level
-from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED, reboot_onu, read_reboot_state, reboot_confirmed, set_vlan3000, running_backup, vlan_command
+from cli import add_macs, collect, detail, diagnose, profile_summary, EXPECTED, reboot_onu, read_reboot_state, reboot_confirmed, set_vlan3000, running_backup, vlan_command, inspect_trunks, add_trunk_vlan3000, TRUNK_ADD
 from mikrotik import record, match_clients, read_arp, api_error, read_interfaces, traffic_sample, traffic_ports, MAX_TRAFFIC_PORTS
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -428,7 +428,7 @@ def page(body, refresh=True, section="dashboard"):
     logout=security.add_csrf('<form method="post" action="/logout"><button>Вийти</button></form>') if identity else '' 
     return HTMLResponse(f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}<title>{title} · Fiber NOC</title>
-<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.10</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.10<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.10 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
+<style>{CSS}</style></head><body><div class="shell"><aside class="sidebar"><a class="brand" href="/"><span class="logo">FN</span><span>Fiber<b>NOC</b><span class="sub">T-NET · 6.11</span></span></a><nav aria-label="Меню">{nav}</nav><div class="sidebar-bottom">Fiber NOC 6.11<br>Management network</div></aside><div class="workspace"><header class="topbar"><strong>{title}</strong><div class="topbar-status"><span class="version">{html.escape(identity[0] if identity else role)} · {html.escape(role)}</span>{logout}</div></header><main>{body}<footer class="foot">Fiber NOC 6.11 · BDCOM EPON / MikroTik</footer></main></div></div></body></html>""")
 
 
 def login_page(message="",status=200):
@@ -1233,6 +1233,7 @@ def devices_page(msg,edit,nas,section,add_host=""):
         for o in CFG["olts"]:
             link = "/olts?" + urllib.parse.urlencode({"edit": o["name"]})
             body += (f'<tr><td>{e(o["name"])}<td>{e(o["host"])}<td>{int(o.get("port") or 23)}<td>{e(profile_summary(o))}<td>{counts.get(o["name"],0)}<td><a href="{e(link)}">Редагувати</a>'
+                     f'<br><a href="/olts/trunks?{urllib.parse.urlencode(dict(olt=o['name']))}">VLAN 3000 · trunk</a>'
                      f'<td><form method=post action="/olts/delete">{field("name", "", o["name"], "hidden")}'
                      '<label><input type=checkbox required> так</label><button>Видалити з панелі</button></form>'
                      +'<form method=post action="/olts/backup">'+field('name','',o['name'],'hidden')+'<button>Бекап OLT</button></form>')
@@ -1260,6 +1261,7 @@ def devices_page(msg,edit,nas,section,add_host=""):
                  + field("port", "Порт Telnet", o.get("port", 23), "number", "min=1 max=65535")
                  + '<label><input type="checkbox" name="allow_reboot" value="yes" '+('checked' if o.get('allow_reboot') else '')+'> Дозволити reboot ONU</label>'
                  + '<label><input type="checkbox" name="allow_vlan3000" value="yes" '+('checked' if o.get('allow_vlan3000') else '')+'> Дозволити VLAN 3000 access (транк і тест підтверджено)</label>'
+                 + '<label><input type="checkbox" name="allow_trunk3000" value="yes" '+('checked' if o.get('allow_trunk3000') else '')+'> Дозволити додавання VLAN 3000 на фізичні trunk-порти (add)</label>'
                  + '<label><input type="checkbox" name="vlan_tag_pvid" value="yes" '+('checked' if o.get('vlan_tag_pvid') else '')+'> Синтаксис tag pvid 3000 (лише якщо перевірено)</label>'
                  + '<button>Зберегти</button></form></div>')
         return page(body,False,"olts")
@@ -1412,6 +1414,7 @@ async def save_olt(request: Request):
     olt["port"] = int(port)
     olt["allow_reboot"]=f.get("allow_reboot")=="yes"
     olt["allow_vlan3000"]=f.get("allow_vlan3000")=="yes"
+    olt["allow_trunk3000"]=f.get("allow_trunk3000")=="yes"
     olt["vlan_tag_pvid"]=f.get("vlan_tag_pvid")=="yes"
     if old:
         CFG["olts"][CFG["olts"].index(old)] = olt
@@ -1674,6 +1677,21 @@ async def onu_vlan_apply(request:Request): return await run_onu_action(request,'
 BACKUP_DIR='olt-backups'
 BACKUP_FILE=re.compile(r'[A-Za-z0-9_-]{1,80}_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{12}\.cfg')
 
+def store_olt_backup(target,raw):
+    os.makedirs(BACKUP_DIR,mode=0o700,exist_ok=True)
+    if os.path.islink(BACKUP_DIR): raise ValueError('Invalid backup directory')
+    os.chmod(BACKUP_DIR,0o700)
+    name=re.sub(r'[^A-Za-z0-9_-]','_',target['name'])[:80] or 'OLT'
+    filename=name+'_'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+'_'+secrets.token_hex(6)+'.cfg'
+    path=os.path.join(BACKUP_DIR,filename)
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as out:
+            out.write(raw); out.flush(); os.fsync(out.fileno())
+    except Exception:
+        os.unlink(path);raise
+    return filename
+
 @app.get('/olts/backup')
 def backups(file:str=''):
     if file:
@@ -1698,22 +1716,99 @@ async def backup_olt(request:Request):
             if time.monotonic()<MANUAL_DUE.get(key,0): raise ValueError('Wait 60 seconds')
             MANUAL_DUE[key]=time.monotonic()+60
             raw=running_backup(target)
-            os.makedirs(BACKUP_DIR,mode=0o700,exist_ok=True)
-            if os.path.islink(BACKUP_DIR): raise ValueError('Invalid backup directory')
-            os.chmod(BACKUP_DIR,0o700)
-            name=re.sub(r'[^A-Za-z0-9_-]','_',target['name'])[:80] or 'OLT'
-            filename=name+'_'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+'_'+secrets.token_hex(6)+'.cfg'
-            path=os.path.join(BACKUP_DIR,filename)
-            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-            try:
-                with os.fdopen(fd,'w',encoding='utf-8') as out: out.write(raw)
-            except Exception:
-                os.unlink(path);raise
-            return filename
+            return store_olt_backup(target,raw)
     try: filename=await run_in_threadpool(work)
     except Exception as exc: return back('Бекап не створено: '+type(exc).__name__)
     security.LOG.info('OLT backup user=%r olt=%r file=%r',security.IDENTITY.get()[0],target['name'],filename)
     return Response(status_code=303,headers={'Location':'/olts/backup'})
+
+def trunk_target(name):
+    target=next((o for o in CFG['olts'] if o['name']==name and o.get('user')),None)
+    if not target: raise ValueError('OLT / Telnet не налаштовано')
+    if security.accounts(CFG).get(security.IDENTITY.get()[0],{}).get('role')!='admin':
+        raise PermissionError('Admin required')
+    return target
+
+def trunk_work(target,fn,write=False):
+    with TELNET_LIMIT,device_lock(target,CLI_LOCKS):
+        if trunk_target(target['name']) is not target: raise ValueError('OLT configuration changed')
+        if write:
+            if target.get('allow_trunk3000') is not True: raise PermissionError('Trunk VLAN write not enabled')
+            with REBOOT_LOCK:
+                if any(j['olt']==target['name'] and j['stage'] in REBOOT_PENDING for j in REBOOT_JOBS.values()):
+                    raise ValueError('Reboot у процесі; дочекайтеся завершення')
+            key=(target['name'],'onu-write')
+            if time.monotonic()<MANUAL_DUE.get(key,0): raise ValueError('Wait 60 seconds before another action')
+            MANUAL_DUE[key]=time.monotonic()+60
+        return fn()
+
+def trunk_page(target,body):
+    return page('<div class="box"><a href="/olts">← OLT Management</a><h1>VLAN 3000 · trunk</h1><p>'+html.escape(target['name']+' · '+target['host'])+'</p>'+body+'</div>',False,'olts')
+
+def vlan_summary(values):
+    if values is None: return '—'
+    groups=[]
+    for v in values:
+        if groups and groups[-1][-1]==v-1: groups[-1].append(v)
+        else: groups.append([v])
+    return ','.join(str(g[0]) if len(g)==1 else f'{g[0]}-{g[-1]}' for g in groups)
+
+@app.get('/olts/trunks')
+def olt_trunks(olt:str=''):
+    try: target=trunk_target(olt)
+    except (ValueError,PermissionError): return Response(status_code=403)
+    return trunk_page(target,'<p>Зчитати поточні фізичні uplink та EPON-порти. Автоматичних змін немає.</p><form method="post" action="/olts/trunks/inspect">'+field('olt','',olt,'hidden')+'<button>Зчитати trunk-порти</button></form>')
+
+@app.post('/olts/trunks/inspect')
+async def olt_trunks_inspect(request:Request):
+    f=await form_data(request)
+    if f is None: return Response(status_code=403)
+    try:
+        target=trunk_target(f.get('olt'))
+        exists,rows=await run_in_threadpool(trunk_work,target,lambda:inspect_trunks(target))
+    except Exception as exc: return back('Trunk: '+type(exc).__name__)
+    enabled=exists and target.get('allow_trunk3000') is True
+    body='<p>VLAN 3000: '+('знайдено' if exists else 'не знайдено явного визначення; створіть/перевірте вручну')+'</p>'
+    if not target.get('allow_trunk3000'): body+='<p>Запис вимкнено в налаштуваннях OLT.</p>'
+    body+='<form method="post" action="/olts/trunks/preview">'+field('olt','',target['name'],'hidden')+'<div class="scroll"><table><tr><th>Вибір<th>Порт<th>Режим<th>Дозволені VLAN<th>Статус</tr>'
+    for n,r in rows.items():
+        present=r['vlans'] is not None and 3000 in r['vlans']
+        can=enabled and not r['reason'] and not present
+        body+='<tr><td>'+('<input type="checkbox" name="ports" value="'+html.escape(n)+'">' if can else '—')+'<td>'+html.escape(r['display'])+'<td>'+html.escape(r['mode'])+'<td>'+html.escape(vlan_summary(r['vlans']))+'<td>'+html.escape(r['reason'] or ('VLAN 3000 є' if present else 'Немає VLAN 3000'))+'</tr>'
+    body+='</table></div>'
+    if enabled: body+='<button>Попередній перегляд</button>'
+    return trunk_page(target,body+'</form>')
+
+@app.post('/olts/trunks/preview')
+async def olt_trunks_preview(request:Request):
+    f=await form_data(request,multi=('ports',))
+    if f is None: return Response(status_code=403)
+    try:
+        target=trunk_target(f.get('olt'))
+        if target.get('allow_trunk3000') is not True: raise PermissionError('Trunk write disabled')
+        selected,digest=await run_in_threadpool(trunk_work,target,lambda:inspect_trunks(target,f.get('ports',[])))
+    except Exception as exc: return back('Trunk: '+(str(exc) if isinstance(exc,(ValueError,PermissionError)) else type(exc).__name__))
+    body='<p>Буде додано лише VLAN 3000, без заміни списку, зміни режиму або шаблону ONU. Перевірте, чи це правильні uplink / PON.</p><table><tr><th>Порт<th>До<th>Після</tr>'
+    for n,v in selected.items(): body+='<tr><td>'+html.escape(n)+'<td>'+vlan_summary(v)+'<td>'+vlan_summary(sorted(set(v)|{3000}))+'</tr>'
+    body+='</table><pre>'+html.escape(TRUNK_ADD)+'</pre><p>Перед записом автоматичний бекап. Змінюється running-config; flash не зберігається. Можливий вплив на мережу.</p><form method="post" action="/olts/trunks/apply">'+field('olt','',target['name'],'hidden')+field('digest','',digest,'hidden')+''.join(field('ports','',n,'hidden') for n in selected)+'<label><input type="checkbox" name="confirm" value="yes" required> Підтверджую вибрані порти</label><button>Додати VLAN 3000</button></form>'
+    return trunk_page(target,body)
+
+@app.post('/olts/trunks/apply')
+async def olt_trunks_apply(request:Request):
+    f=await form_data(request,multi=('ports',))
+    if f is None: return Response(status_code=403)
+    if f.get('confirm')!='yes' or not re.fullmatch(r'[0-9a-f]{64}',f.get('digest','')):
+        return Response('Потрібне підтвердження',status_code=400)
+    try:
+        target=trunk_target(f.get('olt'))
+    except (ValueError,PermissionError): return Response(status_code=403)
+    try:
+        result=await run_in_threadpool(trunk_work,target,lambda:add_trunk_vlan3000(target,f.get('ports',[]),f['digest'],lambda raw:store_olt_backup(target,raw)),True)
+        security.LOG.info('Trunk operation user=%r olt=%r result=returned',security.IDENTITY.get()[0],target['name'])
+    except Exception as exc:
+        security.LOG.warning('Trunk operation user=%r olt=%r result=%s',security.IDENTITY.get()[0],target['name'],type(exc).__name__)
+        result='Не підтверджено: '+(str(exc) if isinstance(exc,(ValueError,PermissionError)) else type(exc).__name__)+'. Перевірте вручну перед повтором.'
+    return trunk_page(target,'<h2>Результат</h2><p>'+html.escape(result)+'</p><p><a href="/olts/backup">Резервні копії</a></p>')
 
 @app.post("/olts/delete")
 async def delete_olt(request: Request):
